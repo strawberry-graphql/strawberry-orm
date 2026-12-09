@@ -18,6 +18,7 @@ from tests.abstract.insert_only_upserts import (
     AbstractTestForwardLinks,
     AbstractTestHandBuiltPayloads,
     AbstractTestHooks,
+    AbstractTestInputs,
     AbstractTestOnMatch,
     AbstractTestUpdateOnMatch,
     AbstractTestValidation,
@@ -157,4 +158,8 @@ class TestUpdateOnMatch(AbstractTestUpdateOnMatch):
 
 
 class TestBooks(AbstractTestBooks):
+    pass
+
+
+class TestInputs(AbstractTestInputs):
     pass

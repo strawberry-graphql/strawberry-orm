@@ -103,7 +103,6 @@ class FieldDefinition:
 
     using: list[str] | None = None
     scope: Callable[..., Any] | None = None
-    compute: dict[str, Any] | None = None
     disable_optimization: bool = False
     on: str | None = None
     permission_classes: list[type] | None = None
@@ -145,7 +144,6 @@ class FieldDefinition:
         return FieldHints(
             using=self.using,
             scope=self.scope,
-            compute=self.compute,
             disable_optimization=self.disable_optimization,
             on=self.on,
         )
@@ -163,7 +161,6 @@ class FieldHints:
 
     using: list[str] | None = None
     scope: Callable[..., Any] | None = None
-    compute: dict[str, Any] | None = None
     disable_optimization: bool = False
     on: str | None = None
 

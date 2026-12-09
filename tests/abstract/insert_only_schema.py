@@ -19,6 +19,11 @@ from strawberry_orm.mutations import RelationPolicy
 SNAPSHOTS = Path(__file__).parent / "snapshots"
 
 
+@strawberry.input
+class ProvenanceInput:
+    source: str
+
+
 def _sdl(*inputs: type) -> str:
     def field_for(input_type: type) -> Any:
         def resolver(input: Any) -> bool:
@@ -140,6 +145,49 @@ class AbstractTestSnapshots:
             model=models.Person, project=person, name="MixedPersonInput"
         )
         _assert_snapshot("mixed", _sdl(upsert))
+
+    def test_inputs(self, orm, models):
+        """Declared inputs join each create input as given, required or not, and
+        no other input."""
+        events = {
+            "_meta": {
+                "name": "SourcedEvent",
+                "immutable": True,
+                "create": True,
+                "upsert": {"where": ["kind", "occurred_on"]},
+                "inputs": {"provenance": ProvenanceInput | None},
+            }
+        }
+        person = {
+            "_meta": {
+                "name": "SourcedPerson",
+                "immutable": True,
+                "create": ["ssn", "dob"],
+                "upsert": {"where": ["ssn", "dob"]},
+                "inputs": {"provenance": ProvenanceInput, "batch": int | None},
+            },
+            "events": events,
+        }
+        upsert = orm.mutations.upsert_node_input(
+            model=models.Person, project=person, name="SourcedPersonInput"
+        )
+        _assert_snapshot("inputs", _sdl(upsert))
+
+    def test_inputs_set_apart_projections_that_differ_only_in_them(self, orm, models):
+        def create_input(inputs: dict[str, Any]) -> type:
+            project = orm.mutations._normalize_model_project(
+                models.Event, {"_meta": {"create": True, **inputs}}
+            )
+            return orm.mutations._create_input(models.Event, project)
+
+        plain = create_input({})
+        sourced = create_input({"inputs": {"provenance": ProvenanceInput | None}})
+        assert plain is not sourced
+        assert plain.__strawberry_definition__.name != (
+            sourced.__strawberry_definition__.name
+        )
+        assert _field_names(sourced) - _field_names(plain) == {"provenance"}
+        assert sourced.__orm_inputs__ == ("provenance",)
 
 
 class AbstractTestAcceptanceExample:
@@ -376,6 +424,28 @@ class AbstractTestConfigurationErrors:
             ({"immutable": "yes"}, "_meta.immutable for Person must be a boolean"),
             ({"maxVisits": 0}, "_meta.maxVisits for Person must be a positive integer"),
             ({"maxVisits": True}, "_meta.maxVisits for Person must be a positive"),
+            (
+                {"update": True, "inputs": {"batch": int}},
+                "_meta.inputs for Person requires a create operation",
+            ),
+            ({"inputs": {}}, "_meta.inputs for Person must be a non-empty dict"),
+            ({"inputs": ["batch"]}, "_meta.inputs for Person must be a non-empty dict"),
+            (
+                {"inputs": {"a batch": int}},
+                "_meta.inputs for Person: 'a batch' is not a valid field name",
+            ),
+            (
+                {"inputs": {"batch": "int"}},
+                "_meta.inputs.batch for Person must be a type",
+            ),
+            (
+                {"inputs": {"batch": None}},
+                "_meta.inputs.batch for Person must be a type",
+            ),
+            (
+                {"inputs": {"name": str, "events": int, "id": int}},
+                "_meta.inputs for Person names events, id, name, which Person has",
+            ),
         ],
     )
     def test_contradictory_meta_is_rejected(self, orm, models, meta, message):

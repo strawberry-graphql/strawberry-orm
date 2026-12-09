@@ -1,6 +1,6 @@
 [project]
 name = "strawberry-orm"
-version = "0.35.0"
+version = "0.36.0"
 description = "Unified, backend-agnostic ORM abstraction for Strawberry GraphQL"
 readme = "README.md"
 license = "MIT"
@@ -62,6 +62,11 @@ dev = [
 [tool.ruff]
 line-length = 88
 target-version = "py312"
+
+[tool.ruff.format]
+# The docs' code blocks align their comments into columns, which the formatter
+# would collapse.
+exclude = ["*.md"]
 
 [tool.ruff.lint]
 select = [

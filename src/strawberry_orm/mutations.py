@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import typing
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
+from types import UnionType
 from typing import Any, Literal
 
 import strawberry
@@ -93,6 +95,12 @@ def _model_key(model: type) -> str:
     return model.__name__[:1].lower() + model.__name__[1:]
 
 
+def _takes_null(annotation: Any) -> bool:
+    """Whether *annotation* is ``T | None``, a field a client may leave out."""
+    union = typing.get_origin(annotation) in (typing.Union, UnionType)
+    return union and type(None) in typing.get_args(annotation)
+
+
 _PROJECT_UNBOUNDED = "__unbounded__"
 _PROJECT_SHALLOW = "__shallow__"
 _PROJECT_LEAF = "__leaf__"
@@ -157,6 +165,8 @@ class RelationPolicy:
     on_match: OnMatch | None = dataclasses.field(default=None, repr=False)
     on_match_links: OnMatchLinks | None = dataclasses.field(default=None, repr=False)
     max_visits: int | None = dataclasses.field(default=None, repr=False)
+    #: ``_meta.inputs``: create inputs that are no column, as ``(name, type)``.
+    inputs: tuple[tuple[str, Any], ...] = dataclasses.field(default=(), repr=False)
 
     @property
     def effective_on_match(self) -> OnMatch:
@@ -413,6 +423,7 @@ class MutationNamespace:
             "name",
             "immutable",
             "maxVisits",
+            "inputs",
             *_OP_META_KEYS,
         }
         unknown_meta_keys = sorted(set(meta) - allowed_meta_keys)
@@ -520,7 +531,7 @@ class MutationNamespace:
         unlink = self._normalize_bool_op(meta, "unlink", model.__name__)
         delete = self._normalize_bool_op(meta, "delete", model.__name__)
 
-        return RelationPolicy(
+        policy = RelationPolicy(
             on_replace_options=on_replace_options,
             create=create,
             update=update,
@@ -535,6 +546,52 @@ class MutationNamespace:
             on_match_links=on_match_links,
             max_visits=max_visits,
         )
+        if "inputs" not in meta:
+            return policy
+        if not policy.offers("create"):
+            raise ValueError(
+                f"_meta.inputs for {model.__name__} requires a create operation: "
+                f"they are fields of its create input"
+            )
+        return dataclasses.replace(
+            policy, inputs=self._normalize_inputs(meta["inputs"], model=model)
+        )
+
+    def _normalize_inputs(
+        self, value: Any, *, model: type
+    ) -> tuple[tuple[str, Any], ...]:
+        if not isinstance(value, dict) or not value:
+            raise ValueError(
+                f"_meta.inputs for {model.__name__} must be a non-empty dict of "
+                f"field names to input types"
+            )
+        for name, annotation in value.items():
+            if not isinstance(name, str) or not name.isidentifier():
+                raise ValueError(
+                    f"_meta.inputs for {model.__name__}: {name!r} is not a "
+                    f"valid field name"
+                )
+            if annotation is None or isinstance(annotation, str):
+                raise ValueError(
+                    f"_meta.inputs.{name} for {model.__name__} must be a type, "
+                    f"such as a strawberry.input class"
+                )
+        # Sent alongside the model's own fields, one of the same name would be
+        # read as both; a column is offered through _meta.create instead.
+        taken = (
+            {name for name, *_ in self._backend._introspect_model(model)}
+            | set(self._relation_specs(model))
+            | self._backend._row_keys(model)
+            | {"id"}
+        )
+        clashing = sorted(set(value) & taken)
+        if clashing:
+            raise ValueError(
+                f"_meta.inputs for {model.__name__} names {', '.join(clashing)}, "
+                f"which {model.__name__} has as a field; declare only inputs "
+                f"that are no column or relation of it"
+            )
+        return tuple(value.items())
 
     def _normalize_match_rules(
         self,
@@ -678,7 +735,8 @@ class MutationNamespace:
         single link sets.
         """
         relations = getattr(cls, "__orm_relations__", {})
-        written = set(annotations).union(
+        inputs = set(cls.__orm_inputs__)  # type: ignore[attr-defined]
+        written = (set(annotations) - inputs).union(
             *(self._written_by(spec) for spec in relations.values())
         )
         self._backend._input_registry.setdefault(model, []).append(
@@ -776,6 +834,8 @@ class MutationNamespace:
         insert_only = policy.insert_only_signature()
         if insert_only is not None:
             entries.append(("insert_only", insert_only))
+        if policy.inputs:
+            entries.append(("inputs", policy.inputs))
         return tuple(entries)
 
     def _project_suffix(self, project: Any) -> str:
@@ -1141,10 +1201,19 @@ class MutationNamespace:
                     annotations[field_name] = list[ref] | None
                     defaults[field_name] = strawberry.UNSET
 
+        inputs = (
+            self._policy_from_project(project).inputs if operation == "create" else ()
+        )
+        for field_name, annotation in inputs:
+            annotations[field_name] = annotation
+            if _takes_null(annotation):
+                defaults[field_name] = strawberry.UNSET
+
         cls.__annotations__ = annotations
         for name, default in defaults.items():
             setattr(cls, name, default)
         cls.__orm_relations__ = relations  # type: ignore[attr-defined]
+        cls.__orm_inputs__ = tuple(name for name, _ in inputs)  # type: ignore[attr-defined]
         self._register_input(model, cls, annotations)
 
     def _single_relation_input(

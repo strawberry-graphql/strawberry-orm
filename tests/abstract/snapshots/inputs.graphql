@@ -1,0 +1,73 @@
+directive @oneOf on INPUT_OBJECT
+
+"""Date (isoformat)"""
+scalar Date
+
+type Mutation {
+  take0(input: SourcedPersonInput!): Boolean!
+}
+
+input ProvenanceInput {
+  source: String!
+}
+
+type Query {
+  ok: Boolean!
+}
+
+input SourcedEventCreate {
+  kind: String
+  occurredOn: Date
+  provenance: ProvenanceInput
+}
+
+input SourcedEventUpsert {
+  """
+  Fields that find an existing Event. Matched rows are not modified; nested rows are appended.
+  """
+  where: SourcedEventWhere!
+
+  """
+  Creates the Event when nothing matches `where`. Matched rows are not modified; nested rows are appended.
+  """
+  create: SourcedEventCreate
+}
+
+input SourcedEventWhere {
+  kind: String!
+  occurredOn: Date!
+}
+
+input SourcedPersonCreate {
+  ssn: String
+  dob: Date
+  events: [SourcedPersonEventsItem!]
+  provenance: ProvenanceInput!
+  batch: Int
+}
+
+input SourcedPersonEventsItem @oneOf {
+  create: SourcedEventCreate
+
+  """
+  Finds the Event by `where`, or creates it from `create`. Matched rows are not modified; nested rows are appended.
+  """
+  upsert: SourcedEventUpsert
+}
+
+input SourcedPersonInput {
+  """
+  Fields that find an existing Person. Matched rows are not modified; nested rows are appended.
+  """
+  where: SourcedPersonWhere!
+
+  """
+  Creates the Person when nothing matches `where`. Matched rows are not modified; nested rows are appended.
+  """
+  create: SourcedPersonCreate
+}
+
+input SourcedPersonWhere {
+  ssn: String!
+  dob: Date!
+}

@@ -5,8 +5,9 @@ from types import SimpleNamespace
 import pytest
 import pytest_asyncio
 import strawberry
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.orm import selectinload
 from strawberry import relay
 
 from strawberry_orm import AbstractRepo, StrawberryORM
@@ -16,6 +17,9 @@ from strawberry_orm.upserts import _declared_fields
 from tests.backends.sqlalchemy.fixtures import main_schema
 from tests.backends.sqlalchemy.models import (
     Base as SABase,
+)
+from tests.backends.sqlalchemy.models import (
+    Comment as SAComment,
 )
 from tests.backends.sqlalchemy.models import (
     Post as SAPost,
@@ -568,3 +572,136 @@ class TestSyncRepoOverridesOnAnAsyncSession:
         info = SimpleNamespace(context={"session": async_seed})
         with pytest.raises(TypeError, match="call its \\*_async variant"):
             AbstractRepo(orm.backend)._get(SATag, 1, info)
+
+
+class TestUnloadedRelationsOnAnAsyncSession:
+    """A relation nothing loaded is read by awaiting it, not by a sync lazy load.
+
+    An ``AsyncSession`` refuses I/O outside its greenlet bridge, so reading
+    such a relation off a row raised ``MissingGreenlet``.
+    """
+
+    def _orm(self):
+        return StrawberryORM.for_sqlalchemy(
+            dialect="sqlite", lazy_resolution="off", warn_missing_scope=False
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_relation_below_one_written_rows_hold_is_loaded(self, async_seed):
+        async_seed.add_all(
+            [
+                SAComment(id=1, body="First!", post_id=1, author_id=1),
+                SAComment(id=2, body="Second!", post_id=4, author_id=3),
+            ]
+        )
+        await async_seed.commit()
+        orm = self._orm()
+
+        @orm.type(SAComment)
+        class CommentType:
+            body: auto
+
+        @orm.type(SAUser)
+        class UserType:
+            name: auto
+            comments: list[CommentType]
+
+            @classmethod
+            def scope_rows(cls, query, info):
+                return query.where(SAUser.name != "Hidden")
+
+        @orm.type(SAPost)
+        class PostType:
+            title: auto
+            author: UserType | None
+
+        @strawberry.type
+        class Query:
+            posts: list[PostType] = orm.field.auto()
+
+        @strawberry.type
+        class Mutation:
+            @strawberry.mutation
+            async def add_posts(self, info: strawberry.Info) -> list[PostType]:
+                session = info.context["session"]
+                authors = (
+                    await session.scalars(
+                        select(SAUser)
+                        .where(SAUser.id.in_([1, 3]))
+                        .options(selectinload(SAUser.posts))
+                        .order_by(SAUser.id)
+                    )
+                ).all()
+                # Appending sets each post's author in memory; the authors'
+                # comments are left unloaded.
+                posts = [SAPost(id=10 + n, title=f"New {n}", body="") for n in (1, 2)]
+                for author, post in zip(authors, posts, strict=True):
+                    author.posts.append(post)
+                await session.commit()
+                return posts
+
+        comment_reads: list[str] = []
+
+        def record(conn, cursor, statement, params, context, executemany):
+            if statement.startswith("SELECT comment."):
+                comment_reads.append(statement)
+
+        engine = async_seed.bind.sync_engine
+        event.listen(engine, "before_cursor_execute", record)
+        try:
+            result = await orm.schema(query=Query, mutation=Mutation).execute(
+                "mutation { addPosts { title author { name comments { body } } } }",
+                context_value={"session": async_seed},
+            )
+        finally:
+            event.remove(engine, "before_cursor_execute", record)
+        assert result.errors is None, result.errors
+        assert result.data == {
+            "addPosts": [
+                {
+                    "title": "New 1",
+                    "author": {"name": "Alice", "comments": [{"body": "First!"}]},
+                },
+                {
+                    "title": "New 2",
+                    "author": {"name": "Charlie", "comments": [{"body": "Second!"}]},
+                },
+            ]
+        }
+        # Both authors' comments, loaded together rather than one per author.
+        assert len(comment_reads) == 1, comment_reads
+
+    @pytest.mark.asyncio
+    async def test_an_unscoped_relation_loads_without_the_optimizer(self, async_seed):
+        orm = self._orm()
+
+        @orm.type(SAUser)
+        class UserType:
+            name: auto
+
+        @orm.type(SAPost)
+        class PostType:
+            title: auto
+            author: UserType
+
+        posts = list(await async_seed.scalars(select(SAPost).order_by(SAPost.id)))
+        for post in posts:
+            async_seed.expire(post, ["author"])
+
+        @strawberry.type
+        class Query:
+            @strawberry.field
+            def posts(self, info: strawberry.Info) -> list[PostType]:
+                return posts
+
+        schema = orm.schema(query=Query, optimizer=False)
+        result = await schema.execute(
+            "{ posts { author { name } } }", context_value={"session": async_seed}
+        )
+        assert result.errors is None, result.errors
+        assert [post["author"]["name"] for post in result.data["posts"]] == [
+            "Alice",
+            "Alice",
+            "Bob",
+            "Charlie",
+        ]

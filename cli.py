@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 import typer
@@ -11,7 +11,7 @@ import typer
 app = typer.Typer(help="strawberry-orm schema inspector")
 
 
-class Backend(str, Enum):
+class Backend(StrEnum):
     django = "django"
     sqlalchemy = "sqlalchemy"
 

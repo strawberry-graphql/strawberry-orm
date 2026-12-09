@@ -175,6 +175,34 @@ BOOK["prequel"] = {
     "publisher": PUBLISHER,
 }
 
+# -- Create inputs that are no column: _meta.inputs ----------------------------
+
+
+@strawberry.input
+class ProvenanceInput:
+    source: str
+
+
+SOURCED_EVENT = {
+    "_meta": {
+        "name": "SourcedEvent",
+        "immutable": True,
+        "create": True,
+        "upsert": {"where": ["kind", "occurred_on"]},
+        "inputs": {"provenance": ProvenanceInput | None},
+    }
+}
+SOURCED_PERSON = {
+    "_meta": {
+        "name": "SourcedPerson",
+        "immutable": True,
+        "create": ["ssn", "dob", "name"],
+        "upsert": {"where": ["ssn", "dob"]},
+        "inputs": {"provenance": ProvenanceInput, "batch": int | None},
+    },
+    "events": SOURCED_EVENT,
+}
+
 ROOTS = {
     "person": ("Person", PERSON, "PersonInput"),
     "quiet_person": ("Person", QUIET_PERSON, "QuietPersonInput"),
@@ -184,6 +212,7 @@ ROOTS = {
     "edit_user": ("User", USER, "EditUserInput"),
     "edit_post": ("Post", POST, "EditPostInput"),
     "edit_book": ("Book", BOOK, "EditBookInput"),
+    "sourced_person": ("Person", SOURCED_PERSON, "SourcedPersonInput"),
 }
 
 ADA = {"ssn": "111-11-1111", "dob": datetime.date(1990, 1, 1)}
@@ -1098,3 +1127,159 @@ class AbstractTestBooks(Fixtures):
             }) }"""
         )
         assert isinstance(error, UpsertNotFoundError)
+
+
+# -- _meta.inputs and on_inputs --------------------------------------------------
+
+
+class InputsRepo(AbstractRepo):
+    """Records, in order, the data each row is created from and each ``on_inputs``."""
+
+    calls: list[tuple[Any, ...]] = []
+
+    def on_before_create(self, data, info):
+        type(self).calls.append(("create", self.model.__name__, dict(data)))
+        return data
+
+    def on_inputs(self, instance, inputs, info):
+        type(self).calls.append(("inputs", self.model.__name__, instance.id, inputs))
+
+
+class AsyncInputsRepo(AbstractRepo):
+    async def on_inputs(self, instance, inputs, info):
+        InputsRepo.calls.append(("inputs", self.model.__name__, instance.id, inputs))
+
+
+def handed(source: str | None) -> dict[str, Any]:
+    """What ``on_inputs`` is handed for a ``provenance`` naming *source*."""
+    return {"provenance": None if source is None else ProvenanceInput(source=source)}
+
+
+def handed_over() -> list[tuple[Any, ...]]:
+    return [call for call in InputsRepo.calls if call[0] == "inputs"]
+
+
+CENSUS = '{ source: "census" }'
+
+
+class AbstractTestInputs(Fixtures):
+    @pytest.fixture(autouse=True)
+    def _repos(self, db, monkeypatch):
+        InputsRepo.calls = []
+        for model in (db.m.Person, db.m.Event):
+            monkeypatch.setitem(db.orm._backend._repos, model, InputsRepo)
+
+    async def test_a_created_row_hands_them_over_after_its_nested_rows(self, db):
+        await db.execute(
+            f"""mutation {{ sourcedPerson(input: {{ {ADA_WHERE} create: {{
+                name: "Ada" provenance: {CENSUS} batch: 7
+                events: [{{ create: {{ kind: "visit", occurredOn: "2026-01-01"
+                                      provenance: {{ source: "visit log" }} }} }}]
+            }} }}) }}"""
+        )
+        [person] = await db.rows(db.m.Person)
+        [event] = await db.rows(db.m.Event)
+        assert (person.name, event.person_id) == ("Ada", person.id)
+        assert [call[:2] for call in InputsRepo.calls] == [
+            ("create", "Person"),
+            ("create", "Event"),
+            ("inputs", "Event"),
+            ("inputs", "Person"),
+        ]
+        assert handed_over() == [
+            ("inputs", "Event", event.id, handed("visit log")),
+            ("inputs", "Person", person.id, {**handed("census"), "batch": 7}),
+        ]
+
+    async def test_they_are_kept_out_of_the_row_data(self, db):
+        await db.execute(
+            f"""mutation {{ sourcedPerson(input: {{ {ADA_WHERE} create: {{
+                name: "Ada" provenance: {CENSUS} batch: 7
+                events: [{{ create: {{ kind: "visit", occurredOn: "2026-01-01"
+                                      provenance: {CENSUS} }} }}]
+            }} }}) }}"""
+        )
+        created = [call[2] for call in InputsRepo.calls if call[0] == "create"]
+        assert created[0] == {**ADA, "name": "Ada"}
+        assert len(created) == 2
+        assert not {"provenance", "batch"} & set(created[1])
+        inserts = [s for s in db.statements if s.split()[0].upper() == "INSERT"]
+        assert inserts
+        assert not [s for s in inserts if "provenance" in s or "batch" in s]
+
+    async def test_a_matched_row_hands_them_over_after_its_appended_rows(self, db, ada):
+        await db.execute(
+            f"""mutation {{ sourcedPerson(input: {{ {ADA_WHERE} create: {{
+                name: "Changed" provenance: {CENSUS}
+                events: [{{ create: {{ kind: "visit", occurredOn: "2026-01-01" }} }}]
+            }} }}) }}"""
+        )
+        [event] = await db.rows(db.m.Event)
+        assert event.person_id == ada.id
+        assert [call[:2] for call in InputsRepo.calls] == [
+            ("create", "Event"),
+            ("inputs", "Person"),
+        ]
+        assert handed_over() == [("inputs", "Person", ada.id, handed("census"))]
+        assert (await db.reload(ada)).name == "Ada"
+        assert "UPDATE" not in db.writes()
+
+    async def test_nested_rows_hand_over_their_own_created_or_matched(self, db, ada):
+        day = datetime.date(2026, 1, 2)
+        await db.create(db.m.Event, id=7, kind="call", occurred_on=day, person=ada)
+        db.clear()
+        await db.execute(
+            f"""mutation {{ sourcedPerson(input: {{ {ADA_WHERE} create: {{
+                provenance: {CENSUS}
+                events: [
+                    {{ create: {{ kind: "visit", occurredOn: "2026-01-01"
+                                 provenance: {{ source: "visit log" }} }} }}
+                    {{ upsert: {{ where: {{ kind: "call", occurredOn: "2026-01-02" }}
+                                 create: {{ provenance: {{ source: "phone" }} }} }} }}
+                    {{ create: {{ kind: "note", occurredOn: "2026-01-03" }} }}
+                    {{ create: {{ kind: "memo", occurredOn: "2026-01-04"
+                                 provenance: null }} }}
+                ]
+            }} }}) }}"""
+        )
+        call, visit, _note, memo = await db.rows(db.m.Event)
+        assert call.id == 7
+        assert handed_over() == [
+            ("inputs", "Event", visit.id, handed("visit log")),
+            ("inputs", "Event", 7, handed("phone")),
+            ("inputs", "Event", memo.id, handed(None)),
+            ("inputs", "Person", ada.id, handed("census")),
+        ]
+
+    async def test_a_plain_ref_list_create_hands_them_over_too(self, db, ada):
+        T = db.T
+        ref = make_ref_type(
+            db.m.Event, create=T["SourcedEventCreate"], update=False, name="SourcedRef"
+        )
+        create = T["SourcedEventCreate"](
+            kind="visit",
+            occurred_on=datetime.date(2026, 1, 1),
+            provenance=ProvenanceInput(source="census"),
+        )
+        await db.apply_refs(ada, "events", [ref(create=create)])
+        [event] = await db.rows(db.m.Event)
+        [(_, _, data), handed_call] = InputsRepo.calls
+        assert (data["kind"], "provenance" in data) == ("visit", False)
+        assert handed_call == ("inputs", "Event", event.id, handed("census"))
+
+    async def test_an_async_on_inputs_needs_async_hooks(self, db, monkeypatch):
+        monkeypatch.setitem(db.orm._backend._repos, db.m.Person, AsyncInputsRepo)
+        T = db.T
+        payload = T["SourcedPersonInput"](
+            where=T["SourcedPersonWhere"](**ADA),
+            create=T["SourcedPersonCreate"](
+                provenance=ProvenanceInput(source="census")
+            ),
+        )
+        if not db.async_hooks:
+            with pytest.raises(TypeError, match="returned an awaitable"):
+                await db.apply(payload)
+            assert await db.rows(db.m.Person) == []
+            return
+        person = await db.apply(payload)
+        assert handed_over() == [("inputs", "Person", person.id, handed("census"))]

@@ -8,6 +8,7 @@ import asyncio
 import datetime
 import sys
 import threading
+import warnings
 from collections.abc import AsyncGenerator
 
 import pytest
@@ -33,6 +34,7 @@ from sqlalchemy import (
 )
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.dialects import mysql, oracle, postgresql, sqlite
+from sqlalchemy.exc import SAWarning
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import (
     DeclarativeBase,
@@ -673,6 +675,102 @@ class TestRowsAResolverHandsBack:
             "{ posts { title author { name } } }",
         )
         assert data["posts"][0] == {"title": "Changed", "author": {"name": "Alice"}}
+
+
+class _ZoneBase(DeclarativeBase):
+    pass
+
+
+class Zone(_ZoneBase):
+    __tablename__ = "zone"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(50))
+    tasks: Mapped[list["Task"]] = relationship(back_populates="zone")
+
+
+class Task(_ZoneBase):
+    __tablename__ = "task"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(50))
+    zone_id: Mapped[int | None] = mapped_column(ForeignKey("zone.id"))
+    zone: Mapped[Zone | None] = relationship(back_populates="tasks")
+
+
+class TestAToOneWithANullKey:
+    """A to-one whose foreign key is ``NULL`` is none, with no statement built."""
+
+    @pytest.fixture
+    def session(self):
+        engine = create_engine("sqlite:///:memory:")
+        _ZoneBase.metadata.create_all(engine)
+        session = sessionmaker(bind=engine)()
+        session.add_all(
+            [
+                Zone(id=1, name="Visible"),
+                Task(id=1, name="Placed", zone_id=1),
+                Task(id=2, name="Loose", zone_id=None),
+            ]
+        )
+        session.commit()
+        try:
+            yield session
+        finally:
+            session.close()
+            engine.dispose()
+
+    def _run(self, session, rows):
+        orm = _orm()
+
+        @orm.type(Zone)
+        class ZoneNode:
+            name: auto
+
+            @classmethod
+            def scope_rows(cls, query, info):
+                return query.where(Zone.name != "Hidden")
+
+        @orm.type(Task)
+        class TaskNode:
+            name: auto
+            zone: ZoneNode | None
+
+        @strawberry.type
+        class Query:
+            @strawberry.field
+            def tasks(self, info: strawberry.Info) -> list[TaskNode]:
+                return rows
+
+        schema = orm.schema(query=Query, optimizer=False)
+        with _Statements(session) as statements:
+            result = schema.execute_sync(
+                "{ tasks { name zone { name } } }", context_value={"session": session}
+            )
+        assert result.errors is None, result.errors
+        return result.data, statements.sql
+
+    def test_sqlalchemy_is_not_asked_to_compare_with_null(self, session):
+        placed, loose = session.scalars(select(Task).order_by(Task.id))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", SAWarning)
+            _data, placed_alone = self._run(session, [placed])
+            data, both = self._run(session, [placed, loose])
+        assert data == {
+            "tasks": [
+                {"name": "Placed", "zone": {"name": "Visible"}},
+                {"name": "Loose", "zone": None},
+            ]
+        }
+        assert len(both) == len(placed_alone), both
+
+    def test_a_key_the_flush_will_set_is_read_after_it(self, session):
+        loose = session.get(Task, 2)
+        zone = session.get(Zone, 1)
+        zone.tasks.append(loose)
+        assert loose.zone_id is None
+        data, _sql = self._run(session, [loose])
+        assert data == {"tasks": [{"name": "Loose", "zone": {"name": "Visible"}}]}
 
 
 class TestAnOrderedScopeKeepsItsOrder:

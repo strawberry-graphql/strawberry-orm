@@ -1,5 +1,7 @@
 """Abstract field hints registration tests (backend-agnostic)."""
 
+import pytest
+
 from strawberry_orm.types import auto
 
 
@@ -92,12 +94,8 @@ class AbstractTestQueryFieldHintsRegistration:
         hints = orm.backend._store.get("PT", "slug")
         assert hints is not None
 
-    def test_compute_hint_registered(self, orm, User):
-        @orm.type(User)
-        class UT:
-            id: auto
-            name: auto = orm.field.auto(compute={"name_len": "length(name)"})
-
-        hints = orm.backend._store.get("UT", "name")
-        assert hints is not None
-        assert hints.compute == {"name_len": "length(name)"}
+    def test_compute_is_refused(self, orm):
+        with pytest.raises(TypeError, match="compute"):
+            orm.field.eager(compute={"name_len": "length(name)"})
+        with pytest.raises(TypeError, match="compute"):
+            orm.field.auto(compute={"name_len": "length(name)"})

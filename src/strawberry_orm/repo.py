@@ -149,6 +149,17 @@ class AbstractRepo(Generic[M]):
     def on_after_create(self, instance: Any, info: Any) -> None:
         """Called after the instance has been flushed / saved."""
 
+    def on_inputs(self, instance: Any, inputs: dict[str, Any], info: Any) -> None:
+        """Called with the values a write sent for the projection's ``_meta.inputs``.
+
+        *inputs* maps each declared input the create payload sent to its value.
+        None of them is a column, so none is in the data the row was built
+        from. Called once *instance* and the rows nested under it are written,
+        whether the write created it or matched it with ``onMatch: "APPEND"``,
+        and not when none of them was sent. It runs inside the write, so what
+        it writes through the session is undone if the write fails.
+        """
+
     def on_before_update(
         self, instance: Any, data: dict[str, Any], info: Any
     ) -> dict[str, Any]:

@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.36.0
+
+### Documentation
+
+- **The README is now a task manual.** It opens with the call to use for each task and the rules that fail silently, and each section is the contract for that call. The long-form detail — how a load is planned, subclass scopes and repos, filter and page limits, grouping, and MCP — is in `docs/behavior.md`. Option tables live in the API reference.
+
+### Security
+
+- **`orm.backend.field()` and `orm.backend.connection()` dropped `permission_classes`, serving the field unguarded.** Each passed on only a few keywords it knew, so `@orm.backend.field(permission_classes=[IsAdmin])` resolved for every client, as did `field(using=[...], permission_classes=...)` and `connection(permission_classes=...)`. Without an optimizer hint both now hand every keyword to `strawberry.field`, which honours it or raises `TypeError`. With `using=`, `scope=` or `disable_optimization=`, `field()` also carries `permission_classes`, `deprecation_reason` and `metadata`, and raises `TypeError` for any keyword it cannot honour, such as `on=` or a misspelt one, where it dropped them before.
+
+### Added
+
+- **`_meta.inputs` and `AbstractRepo.on_inputs(instance, inputs, info)`.** A projection can declare create inputs that are no column, such as `{"inputs": {"provenance": ProvenanceInput}}`; each joins the projection's generated create input wherever it appears, required unless its annotation is `T | None`. What a write sends for them is kept out of the row's data and handed to the repo's `on_inputs` once the row and the rows nested under it are written, for a row the write creates and for a row an upsert matches with `onMatch: "APPEND"`, which no hook was shown the payload for before. Generated create inputs carry the names as `__orm_inputs__`.
+
+### Fixed
+
+- **A relation annotated `list[T] | None` or `Optional[list[T]]` was read as a to-one.** On SQLAlchemy and Tortoise, `posts: list[PostType] | None` over a one-to-many handed one post to a field expecting a list, and the client got `Expected Iterable`. On Django it returned the list but took no `filter` or `order`. Such a relation is now a to-many on every backend and takes the arguments a `list[T]` relation takes.
+- **A root field annotated `list[T] | None` or `Optional[list[T]]` was not built from `T`.** Without a resolver, `posts: list[PostType] | None = orm.field.eager()` was refused at schema build as naming no `@orm.type` declared before `Query`; with one, the field took no `filter` or `order` arguments. Both spellings are now read as `list[T]`, and a resolver may still return `None`.
+- **SQLAlchemy: a scoped to-one whose foreign key is `NULL` sent a statement comparing the related key with `NULL`.** With a scoped `CommentType`, `{ comments { parent { body } } }` ran one `SELECT … WHERE comment.id = NULL` for each comment without a parent, which can match no row, and SQLAlchemy warned about each. Such a relation now resolves to `null` without a statement, unless the session holds changes its autoflush may still write to the key.
+- **SQLAlchemy: on an `AsyncSession`, a relation nothing had loaded was read with a sync lazy load, which raised `MissingGreenlet`.** A post a mutation appended to `author.posts` holds that author, and the optimizer loaded nothing below a relation it found held, so `{ addPost { author { name comments { body } } } }` with a scoped `UserType` failed on `comments`. With `optimizer=False`, every unscoped relation a row had not loaded failed the same way. The optimizer now loads what is below the rows a relation holds, and a relation still unloaded is read through the session's `run_sync`.
+
+### Removed
+
+- **`compute=` on `orm.field.eager()` and `orm.field.auto()`, and `compute` on `FieldDefinition` and `FieldHints`.** It was accepted, stored and documented, but nothing read it: no value was computed, and the field's column was left out of the generated filter and order inputs as though one were. Passing it now raises `TypeError`. Use `@orm.field.computed(using=[...])` for a value derived from a row. A field that only had `compute=` is filterable and orderable again once it is dropped.
+
 ## 0.35.0
 
 ### Security

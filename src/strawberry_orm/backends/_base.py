@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from dataclasses import field as dc_field
 from decimal import Decimal
 from difflib import get_close_matches
-from types import MappingProxyType
+from types import MappingProxyType, UnionType
 from typing import Any, Literal
 from weakref import WeakKeyDictionary
 
@@ -677,9 +677,9 @@ def _declared_by_auto_field(
 def _reads_as_is(value: Any) -> bool:
     """True when a type field reads its column or relation exactly as stored.
 
-    A resolver of the developer's own, an ``on=`` view, ``compute=``,
-    permission classes or field extensions all may show the caller something
-    other than the column, or show it to fewer callers. Filtering or sorting
+    A resolver of the developer's own, an ``on=`` view, permission classes
+    or field extensions all may show the caller something other than the
+    column, or show it to fewer callers. Filtering or sorting
     on the column would get around that, so such a field does not open its
     column to the inputs. A ``scope=`` does: filter traversal applies the
     field's scope too.
@@ -687,7 +687,7 @@ def _reads_as_is(value: Any) -> bool:
     from strawberry_orm.types import FieldDefinition
 
     if isinstance(value, FieldDefinition):
-        return not (value.on or value.compute or value.permission_classes)
+        return not (value.on or value.permission_classes)
     if isinstance(value, StrawberryField):
         pending = getattr(value, "_orm_pending_connection", None)
         if pending is not None:
@@ -1218,7 +1218,11 @@ def invoke_custom_callback(
 
 
 def extract_element_type(ann: Any) -> Any:
-    """Extract T from ``list[T]``, or return ``None``."""
+    """Extract T from ``list[T]`` or ``list[T] | None``, or return ``None``."""
+    if typing.get_origin(ann) in (typing.Union, UnionType):
+        args = [arg for arg in typing.get_args(ann) if arg is not type(None)]
+        if len(args) == 1:
+            ann = args[0]
     if typing.get_origin(ann) is list:
         args = typing.get_args(ann)
         if args:
@@ -2999,26 +3003,38 @@ class BaseBackend:
     # -- Fields --------------------------------------------------------------
 
     def field(self, **kwargs: Any) -> Any:
+        """A ``strawberry.field``, or with an optimizer hint a ``FieldDefinition``.
+
+        Every keyword is honoured or refused, never dropped: one dropped could
+        be ``permission_classes``, serving the field unguarded.
+        """
         from strawberry_orm.types import FieldDefinition
 
-        hint_keys = {"using", "scope", "compute", "disable_optimization"}
-        if hint_keys & set(kwargs):
-            return FieldDefinition(
-                using=kwargs.get("using"),
-                scope=kwargs.get("scope"),
-                compute=kwargs.get("compute"),
-                disable_optimization=kwargs.get("disable_optimization", False),
-                description=kwargs.get("description"),
+        hints = {"using", "scope", "disable_optimization"} & set(kwargs)
+        if not hints:
+            return strawberry.field(**kwargs)
+        taken = {
+            "using",
+            "scope",
+            "disable_optimization",
+            "description",
+            "deprecation_reason",
+            "permission_classes",
+            "metadata",
+        }
+        unknown = sorted(set(kwargs) - taken)
+        if unknown:
+            raise TypeError(
+                f"field() with {', '.join(sorted(hints))} takes only "
+                f"{', '.join(sorted(taken))}; it got {', '.join(unknown)}"
             )
-        allowed = {"description", "deprecation_reason", "default", "resolver", "name"}
-        return strawberry.field(**{k: v for k, v in kwargs.items() if k in allowed})
+        return FieldDefinition(**kwargs)
 
     def node(self, **kwargs: Any) -> Any:
         return strawberry.field(**kwargs)
 
     def connection(self, **kwargs: Any) -> Any:
-        allowed = {"description", "deprecation_reason", "default", "resolver", "name"}
-        return strawberry.field(**{k: v for k, v in kwargs.items() if k in allowed})
+        return strawberry.field(**kwargs)
 
     def materialize_query(self, query: Any, info: Any) -> Any:
         return query

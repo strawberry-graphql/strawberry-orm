@@ -131,12 +131,23 @@ def _type_name(cls: type) -> str:
 
 def _scalars(payload: Any, cls: type) -> dict[str, Any]:
     relations = cls.__orm_relations__  # type: ignore[attr-defined]
+    inputs = cls.__orm_inputs__  # type: ignore[attr-defined]
     return {
         name: getattr(payload, name)
         for name in cls.__dataclass_fields__  # type: ignore[attr-defined]
         if name != "id"
         and name not in relations
+        and name not in inputs
         and getattr(payload, name) is not strawberry.UNSET
+    }
+
+
+def _inputs(payload: Any, cls: type) -> dict[str, Any]:
+    """What *payload* sent for the inputs ``_meta.inputs`` declares on *cls*."""
+    return {
+        name: getattr(payload, name)
+        for name in getattr(cls, "__orm_inputs__", ())
+        if getattr(payload, name) is not strawberry.UNSET
     }
 
 
@@ -739,6 +750,9 @@ class UpsertWriter:
             create = getattr(payload, "create", strawberry.UNSET)
             if _is_set(create):
                 yield from self._append(instance, create, fields["create"], policy)
+                yield from self._hand_over_inputs(
+                    self._repo(owner), instance, create, fields["create"]
+                )
         return instance, True
 
     def _create(
@@ -785,7 +799,20 @@ class UpsertWriter:
                 yield from self._check_taken(model, spec, holder, target)
         self._after_write(repo.on_after_create, instance)
         yield from self._apply_to_many(instance, payload, cls, created=True)
+        yield from self._hand_over_inputs(repo, instance, payload, cls)
         return instance
+
+    def _hand_over_inputs(
+        self, repo: AbstractRepo, instance: Any, payload: Any, cls: type
+    ) -> Steps:
+        """Give *repo* what *payload* sent for its inputs, once *instance* is written.
+
+        Called for a row created or matched with ``onMatch: "APPEND"``, after
+        the rows nested under it.
+        """
+        inputs = _inputs(payload, cls)
+        if inputs:
+            yield repo.on_inputs(instance, inputs, self._info)
 
     def _update(
         self, instance: Any, payload: Any, cls: type, models: list[type]
@@ -907,8 +934,13 @@ class UpsertWriter:
             models = yield from self._concerned(model)
             if (yield from self._denied("create", models)) is not None:
                 return
+            inputs = _inputs(value, type(value))
             data = {
-                **input_to_dict(value),
+                **{
+                    name: sent
+                    for name, sent in input_to_dict(value).items()
+                    if name not in inputs
+                },
                 **self._ops.parent_assignment(parent.instance, parent.spec),
             }
             data = yield repo.on_before_create(data, self._info)
@@ -916,6 +948,8 @@ class UpsertWriter:
             yield from self._check_repos(models, "can_create", data)
             child = yield self._ops.create(repo, model, data)
             self._after_write(repo.on_after_create, child)
+            if inputs:
+                yield repo.on_inputs(child, inputs, self._info)
             yield from self._check_joined(parent, child)
         elif operation == "update":
             data = input_to_dict(value)

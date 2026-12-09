@@ -2,7 +2,7 @@
 
 Every public name `strawberry_orm` exports, with its signature.
 
-This is a lookup table, not a guide. For what the pieces are *for* and how they fit together, read the [README](README.md); each section here links back to the relevant part of it.
+This is a lookup table, not a guide. For which call to use, read the [README](README.md). For why a load, filter, page, or write behaves as it does, read [docs/behavior.md](docs/behavior.md). Each section here links to the relevant part of the README.
 
 ## Contents
 
@@ -140,7 +140,7 @@ Build a reference input for writing related lists. `make_ref_type` is the standa
 `orm.field` is a namespace of two forms, told apart by whether your callable receives the parent row. See [The two kinds of field](README.md#the-two-kinds-of-field).
 
 ```python
-orm.field.eager(fn=None, *, scope=None, filters=None, order=None, compute=None,
+orm.field.eager(fn=None, *, scope=None, filters=None, order=None,
                 disable_optimization=False, permission_classes=None,
                 description=None, deprecation_reason=None, tags=None, metadata=None)
 ```
@@ -160,7 +160,6 @@ A field you resolve yourself: your callable receives `self` and runs once per pa
 | --- | --- | --- |
 | `scope` | `eager` | Narrow rows through this relation edge; the keyword spelling of handing `eager` a `(query, info)` callable. |
 | `using` | `lazy` | Relations the resolver reads, eager-loaded alongside the parent. An entry can walk several hops, `"author.posts"` or `"author__posts"`, and each hop is scoped as a selection of it would be. |
-| `compute` | `eager` | Backend expressions annotated onto the query. |
 | `filters` / `order` | both | Attach generated `filter` / `order` arguments to this field. On an `@orm.type`, `eager` takes them only on a to-many relation, where an argument not given falls back to the related type's; on a to-one relation, a column or an `on=` view they raise. |
 | `disable_optimization` | `eager` | Skip the optimizer for this field, and silence its lazy-load warning. |
 | `permission_classes` | `eager` | Strawberry permission classes. |
@@ -380,6 +379,7 @@ Catch-all Relay node mutation *inputs* with recursive nested refs; you write the
 | `upsert.onMatchLinks` | `"ERROR"` (default) or `"IGNORE"`; only with `onMatch: "APPEND"` |
 | `immutable` | `True`: no `update`, `unlink`, `delete` or `onReplace`; matches `APPEND` unless `onMatch: "IGNORE"` |
 | `maxVisits` | positive integer: how many times the model may appear on one nesting path |
+| `inputs` | a dict of field names to input annotations, such as `{"provenance": ProvenanceInput}`: fields of the create input that are no column, required unless the annotation is `T \| None`; requires a create operation, and a name the model has as a field raises. What a write sends for them goes to the repo's `on_inputs`, never into the row's data |
 | `name` | a name for the projection's generated types, which also lets it recurse |
 
 Contradictory keys raise `ValueError` when the input is built, as does naming a column that the model's `@orm.type` excludes; generated inputs leave such columns out. See [What a match does](README.md#what-a-match-does-onmatch-and-immutable).
@@ -415,6 +415,7 @@ Subclass per model and pass `repos={Model: MyRepo}` to authorize writes and hook
 | `on_match` | `(instance, info) -> None`, once per matched row; may be `async` on an async session |
 | `on_before_create` | `(data, info) -> data` |
 | `on_after_create` | `(instance, info) -> None` |
+| `on_inputs` | `(instance, inputs, info) -> None`, with what the create payload sent for `_meta.inputs`, once the row and the rows nested under it are written: a created row's, and a row matched with `onMatch: "APPEND"`. Not called when none was sent; may be `async` on an async session |
 | `on_before_update` | `(instance, data, info) -> data` |
 | `on_after_update` | `(instance, info) -> None` |
 | `on_before_delete` | `(instance, info) -> None` |
@@ -485,8 +486,8 @@ Strawberry's Relay node resolution hook.
 | `Ordering` | `ASC`, `DESC`, `ASC_NULLS_FIRST`, `ASC_NULLS_LAST`, `DESC_NULLS_FIRST`, `DESC_NULLS_LAST` |
 | `DateGroupByInterval` | `DAY`, `WEEK`, `MONTH`, `QUARTER`, `YEAR` |
 | `DateGroupByOption` | Input pairing a date column with an interval. |
-| `FieldDefinition` | What `orm.field.eager` returns for a scope or metadata: `using`, `scope`, `compute`, `disable_optimization`, `permission_classes`, `description`, `declared_type`, `metadata`, `filters`, `order`, `deprecation_reason`. |
-| `FieldHints` | The optimizer-relevant subset: `using`, `scope`, `compute`, `disable_optimization`. |
+| `FieldDefinition` | What `orm.field.eager` returns for a scope or metadata: `using`, `scope`, `disable_optimization`, `permission_classes`, `description`, `declared_type`, `metadata`, `filters`, `order`, `deprecation_reason`. |
+| `FieldHints` | The optimizer-relevant subset: `using`, `scope`, `disable_optimization`. |
 | `OperationInfo` | `messages: list[OperationMessage]` |
 | `OperationMessage` | `kind`, `field`, `message` |
 | `UNSET` | Strawberry's sentinel, re-exported to distinguish "absent" from "null" in partial inputs. |

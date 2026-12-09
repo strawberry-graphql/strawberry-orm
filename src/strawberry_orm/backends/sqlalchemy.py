@@ -296,15 +296,16 @@ def _unloaded_levels(
 ) -> list[tuple[type, list[Any], dict[str, _PlannedLoad]]]:
     """Cut *level* down to what *rows* do not hold: ``(model, rows, level)``.
 
-    A relation every row holds is dropped, and what is under it is asked of
-    the rows it holds, so only a missing level is read. Parents come first.
+    A relation every row holds is dropped. Whether or not it is, what is under
+    it is asked of the rows it holds, so only a missing level is read. A row a
+    write built holds what the write set on it, which no load fills again,
+    so nothing else would load below it. Parents come first.
     """
     missing: dict[str, _PlannedLoad] = {}
     below: list[tuple[type, list[Any], dict[str, _PlannedLoad]]] = []
     for name, load in level.items():
         if not _holds(rows, name, load):
             missing[name] = load
-            continue
         children = _related_rows(rows, name)
         if children and load.children:
             below.extend(_unloaded_levels(load.mapper.class_, children, load.children))
@@ -2760,6 +2761,29 @@ def _sa_link_class(prop: Any) -> type | None:
     return None
 
 
+def _links_to_nothing(instance: Any, parent_model: type, fname: str) -> bool:
+    """Whether *instance* holds to-one *fname*'s foreign key as ``NULL``.
+
+    No row can match it: a statement would compare the related key with
+    ``NULL``, which finds nothing and which SQLAlchemy warns about. A key that
+    is not loaded is not known, and while the session has changes to flush,
+    the statement's autoflush may still set it, so neither is trusted.
+    """
+    from sqlalchemy.orm import MANYTOONE
+
+    rel = sa_inspect(parent_model).relationships[fname]
+    keys = _join_keys(rel)
+    if rel.direction is not MANYTOONE or keys is None:
+        return False
+    state = sa_inspect(instance)
+    session = state.session
+    pending = session is not None and (session.new or session.dirty or session.deleted)
+    if pending and session.autoflush:
+        return False
+    key = state.mapper.get_property_by_column(keys[0]).key
+    return key in state.dict and state.dict[key] is None
+
+
 def _scoped_sa_relation(
     backend: Any,
     instance: Any,
@@ -2792,6 +2816,12 @@ def _scoped_sa_relation(
 
     restrict = backend.relation_scope(parent_model, fname, info)
     if restrict is None:
+        if fname in sa_inspect(instance).unloaded:
+            session = backend._row_session(instance)
+            if backend._is_async_session(session):
+                # Loading it is I/O, which an AsyncSession allows only through
+                # its greenlet bridge: read plainly, it raises MissingGreenlet.
+                return session.run_sync(lambda _sync: getattr(instance, fname))
         return getattr(instance, fname)
     # Checked and returned as one value: an offloaded load can replace it.
     held = _held(instance, fname)
@@ -2802,6 +2832,8 @@ def _scoped_sa_relation(
         held=lambda _row, _name: held,
     ):
         return held
+    if _links_to_nothing(instance, parent_model, fname):
+        return [] if uselist else None
 
     stmt = select(rel_model).where(with_parent(instance, getattr(parent_model, fname)))
     rows = backend._execute_stmt(restrict(stmt, info), info)

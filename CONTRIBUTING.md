@@ -164,7 +164,7 @@ Schemas are seeded with demo data by default; pass `--no-seed` for an empty data
 
 ## Documentation
 
-The README is the single source of user documentation. If your change affects behavior a user can observe, update the relevant section in the same pull request — including the option tables under [Backends](README.md#backends) and, for anything scoping-related, the [Security](README.md#security) chapter.
+The [README](README.md) is the task manual, and [docs/behavior.md](docs/behavior.md) is the detail behind it. If your change affects behavior a user can observe, update whichever of the two a user would read, in the same pull request. Option tables live in the [API reference](API_REFERENCE.md#options). Anything scoping-related also belongs in the README's [Security](README.md#security) section.
 
 ## Commits and pull requests
 

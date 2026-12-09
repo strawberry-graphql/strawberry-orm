@@ -44,7 +44,8 @@ BackendName = Literal["django", "sqlalchemy", "tortoise"]
 
 
 def _extract_list_element(ann: Any) -> Any:
-    """Return *T* from ``list[T]``, or ``None``."""
+    """Return *T* from ``list[T]`` or ``list[T] | None``, or ``None``."""
+    ann = _unwrap_optional_annotation(ann)
     if _typing.get_origin(ann) is list:
         args = _typing.get_args(ann)
         if args:
@@ -653,7 +654,6 @@ class FieldFactory:
         scope: Callable[..., Any] | None = None,
         filters: Any | None = None,
         order: Any | None = None,
-        compute: dict[str, Any] | None = None,
         disable_optimization: bool = False,
         permission_classes: list[type] | None = None,
         description: str | None = None,
@@ -686,15 +686,12 @@ class FieldFactory:
         """
         merged = field_metadata(metadata, tags)
         supplied = fn if fn is not None else scope
-        if supplied is not None or any(
-            [on, compute, disable_optimization, permission_classes]
-        ):
+        if supplied is not None or any([on, disable_optimization, permission_classes]):
             if supplied is not None:
                 check_scope_signature(supplied)
             return FieldDefinition(
                 scope=supplied,
                 on=on,
-                compute=compute,
                 disable_optimization=disable_optimization,
                 permission_classes=permission_classes,
                 description=description,
@@ -769,7 +766,6 @@ class FieldFactory:
         order: Any | None = None,
         using: list[str] | None = None,
         scope: Callable[..., Any] | None = None,
-        compute: dict[str, Any] | None = None,
         disable_optimization: bool = False,
         permission_classes: list[type] | None = None,
         description: str | None = None,
@@ -778,11 +774,10 @@ class FieldFactory:
         """Deprecated alias for :meth:`eager`."""
         if scope is not None:
             check_scope_signature(scope)
-        if any([using, scope, compute, disable_optimization, permission_classes]):
+        if any([using, scope, disable_optimization, permission_classes]):
             return FieldDefinition(
                 using=using,
                 scope=scope,
-                compute=compute,
                 disable_optimization=disable_optimization,
                 permission_classes=permission_classes,
                 description=description,

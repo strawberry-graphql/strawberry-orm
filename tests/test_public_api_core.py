@@ -56,6 +56,59 @@ class TestPublicApiCore:
         assert result.errors is not None
         assert "denied" in str(result.errors[0]).lower()
 
+    @pytest.mark.parametrize(
+        "hint", [{}, {"using": ["posts"]}, {"disable_optimization": True}]
+    )
+    def test_backend_field_applies_permission_classes(self, sa_session, hint):
+        """They were dropped, with or without a hint, serving the field unguarded."""
+        orm = StrawberryORM.for_sqlalchemy(dialect="sqlite")
+
+        @orm.type(SAUser)
+        class UserType:
+            id: auto
+            name: auto = orm.backend.field(
+                permission_classes=[DenyPermission],
+                deprecation_reason="Use id",
+                **hint,
+            )
+
+        @strawberry.type
+        class Query:
+            users: list[UserType] = orm.field.auto()
+
+        schema = strawberry.Schema(query=Query, extensions=[orm.optimizer_extension()])
+        assert '@deprecated(reason: "Use id")' in str(schema)
+        result = schema.execute_sync(
+            "{ users { id name } }",
+            context_value={"session": sa_session},
+        )
+        assert result.data is None
+        assert [error.message for error in result.errors] == ["denied"]
+
+    def test_backend_connection_applies_permission_classes(self):
+        orm = StrawberryORM.for_sqlalchemy(dialect="sqlite")
+
+        @strawberry.type
+        class Query:
+            @orm.backend.connection(permission_classes=[DenyPermission])
+            def secret(self) -> str:
+                return "leaked"
+
+        result = strawberry.Schema(query=Query).execute_sync("{ secret }")
+        assert result.data is None
+        assert [error.message for error in result.errors] == ["denied"]
+
+    def test_backend_fields_refuse_keywords_they_cannot_honour(self):
+        orm = StrawberryORM.for_sqlalchemy(dialect="sqlite")
+
+        with pytest.raises(
+            TypeError, match=r"field\(\) with using takes only .*; it got on$"
+        ):
+            orm.backend.field(using=["posts"], on="posts")
+        for factory in (orm.backend.field, orm.backend.connection):
+            with pytest.raises(TypeError, match="descriptoin"):
+                factory(descriptoin="typo")
+
     def test_auto_with_metadata_registers_hints(self, sa_session):
         orm = StrawberryORM.for_sqlalchemy(dialect="sqlite")
 
@@ -403,11 +456,8 @@ class TestFieldNamespaceEdges:
 
     def test_auto_carries_metadata_through(self):
         orm = self._orm()
-        definition = orm.field.auto(
-            using=["author"], compute={"n": 1}, disable_optimization=True
-        )
+        definition = orm.field.auto(using=["author"], disable_optimization=True)
         assert definition.using == ["author"]
-        assert definition.compute == {"n": 1}
         assert definition.disable_optimization is True
 
     def test_custom_can_add_filter_and_order_arguments(self, sa_session):
