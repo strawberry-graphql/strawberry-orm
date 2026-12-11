@@ -450,14 +450,16 @@ For `{ users { name posts { title } } }` the order is always `PostType.scope_row
 | Column exposure  | filters, ordering, group-by and aggregates follow the type's fields; write inputs leave out what `exclude=` hides | `exclude=[...]` on `@orm.type` for a column no input may write or match on, or `orm.field.eager(permission_classes=…)` — [write inputs follow the model](#write-inputs-follow-the-model) |
 | Query size       | page size, `order`/`groupBy` length, group count | `default_query_limit` for root lists; a query budget (Strawberry's `MaxAliasesLimiter`, `MaxTokensLimiter`, `QueryDepthLimiter`)              |
 | Mutations        | —                             | auth in resolvers; `authorize` callback on `apply_ref_list`                                                                              |
-| Write access     | a repo's `scope_query` and `can_*` hooks on every generated write | a repo per writable model whose `scope_query` mirrors its `scope_rows` — [writes do not apply `scope_rows`](#writes-do-not-apply-scope_rows) |
+| Write access     | a repo's `scope_query` and `can_*` hooks on every generated write | a repo per writable model, with the type built from it (`@orm.type(PostRepo)`) or a `scope_query` that mirrors its `scope_rows` — [writes do not apply `scope_rows`](#writes-do-not-apply-scope_rows) |
 | Custom resolvers | —                             | same as hand-written DB access — you own scoping                                                                                         |
 
 Strawberry's `QueryDepthLimiter` and `MaxAliasesLimiter` walk a fragment again wherever it is spread, so an operation of a few hundred tokens whose fragments each spread the next several times can hold one for seconds before anything runs (`QueryDepthLimiter` took 6 seconds over five levels of 32 spreads on strawberry-graphql 0.341.2). The optimizer plans each fragment once per operation and refuses an operation that would plan more loads than its size allows, but the limiters run first; until they do the same, refuse operations with more fragment spreads than your clients send, with a validation rule of your own.
 
 #### Writes do not apply `scope_rows`
 
-`scope_rows` narrows what a caller reads. `orm.apply_upsert()` and `orm.apply_ref_list()` find the rows they write through the model's repo instead, so a model clients can write needs an `AbstractRepo` whose `scope_query` narrows the query as its `scope_rows` does. Without one, a caller can update, link or re-point any row by its ID: taking another user's post into their own `posts` list makes it theirs, and readable. An upsert's match on `where` answers too, telling a caller whether a hidden row with those values exists. A `scope_query` narrows rows with conditions. One that adds a limit, offset or fetch (`.limit(2)`, `qs[:2]`, `.offset(1)`) is refused wherever a write looks a row up, because the lookup takes its own limit, and one allowing no rows (`.limit(0)`, `qs[:0]`, `.none()`) hides every row: the rule `scope_rows` and `scope=` follow. A subclass of the model (an inherited SQLAlchemy mapping, a Django proxy or multi-table child) with no repo of its own is written through the model's. A subclass row with a repo of its own is written through that one, even when the write reaches it through the base: a row a read hands back as the subclass is that subclass's, and where it reads as a base row (a Django multi-table child, or a SQLAlchemy joined-table subclass mapped without `polymorphic_on`) the write looks for it in each such subclass's table and takes the deepest one holding it. A row two unrelated subclasses both hold is one no single repo can answer for, so a write treats it as missing, and re-pointing a link off one is refused. A Django proxy keeps its rows in its base's table with nothing to tell them apart, so its repo governs only inputs built on the proxy; reached through the base, a proxy's row is the base's. All of this holds for one repo class registered for both models: its `self.model` is the row's own model when it answers for the row. A row is a row of each model it inherits, so the base keeps its say: the row must be one each of their repos' `scope_query` shows, and `authorize=`, a `MutationPolicy` and the repos' `can_*` are asked about every model the row belongs to (the input's model and its bases, then the row's own model and its bases), each repo once. So the base's repo is asked its `can_*` too, and a check keyed on `Doc` refuses a `Contract` row. An upsert's match on `where` leaves out a row any of those repos' `scope_query` hides, a base's as well as a subclass's, so it cannot count one.
+`scope_rows` narrows what a caller reads. `orm.apply_upsert()` and `orm.apply_ref_list()` find the rows they write through the model's repo instead, so a model clients can write needs an `AbstractRepo` whose `scope_query` narrows the query as its `scope_rows` does. A type built from the repo, `@orm.type(PostRepo)` or `@orm.type(Post, repo=PostRepo)`, has the repo's `scope_query` as its `scope_rows`, one function the library holds to on both sides. Without one, a caller can update, link or re-point any row by its ID: taking another user's post into their own `posts` list makes it theirs, and readable. An upsert's match on `where` answers too, telling a caller whether a hidden row with those values exists. A `scope_query` narrows rows with conditions. One that adds a limit, offset or fetch (`.limit(2)`, `qs[:2]`, `.offset(1)`) is refused wherever a write looks a row up, because the lookup takes its own limit, and one allowing no rows (`.limit(0)`, `qs[:0]`, `.none()`) hides every row: the rule `scope_rows` and `scope=` follow. A subclass of the model (an inherited SQLAlchemy mapping, a Django proxy or multi-table child) with no repo of its own is written through the model's. A subclass row with a repo of its own is written through that one, even when the write reaches it through the base: a row a read hands back as the subclass is that subclass's, and where it reads as a base row (a Django multi-table child, or a SQLAlchemy joined-table subclass mapped without `polymorphic_on`) the write looks for it in each such subclass's table and takes the deepest one holding it. A row two unrelated subclasses both hold is one no single repo can answer for, so a write treats it as missing, and re-pointing a link off one is refused. A Django proxy keeps its rows in its base's table with nothing to tell them apart, so its repo governs only inputs built on the proxy; reached through the base, a proxy's row is the base's. All of this holds for one repo class registered for both models: its `self.model` is the row's own model when it answers for the row. A row is a row of each model it inherits, so the base keeps its say: the row must be one each of their repos' `scope_query` shows, and `authorize=`, a `MutationPolicy` and the repos' `can_*` are asked about every model the row belongs to (the input's model and its bases, then the row's own model and its bases), each repo once. So the base's repo is asked its `can_*` too, and a check keyed on `Doc` refuses a `Contract` row. An upsert's match on `where` leaves out a row any of those repos' `scope_query` hides, a base's as well as a subclass's, so it cannot count one.
+
+With types built from the base's and a subclass's repos, a read through the subclass's type and a write through either hold a subclass row to both scopes. A read through the base's type that hands the row back as a base row (a Django multi-table child, a SQLAlchemy joined-table subclass mapped without `polymorphic_on`) holds it to the base's scope alone, as there is nothing in the row to say which subclass it is; a write reaching it through the base finds its subclass and asks that repo as well. So through the base a write can change fewer rows than a read shows, never more.
 
 A unique constraint compares every row in the table, the ones the caller cannot read included. Creating a row with an email another tenant's user already has comes back as `The database refused the write`, and any other email succeeds, so a caller can test whether a value is taken anywhere. Where that is sensitive, make the constraint per tenant (unique on `tenant_id` and `email` together), so the values it compares are only the tenant's own.
 
@@ -467,7 +469,7 @@ A generated create, update or `where` input is built from the model, not from a 
 
 #### Write hooks run before the checks
 
-A repo's `on_before_create` and `on_before_update` run before `can_create` and `can_update`, so a hook can fill in what the check reads, such as the caller's tenant. They are handed the client's data before anything has approved it: keep side effects, such as sending mail, for `on_after_*`, which run once the whole write has passed every check and the database has accepted it (SQLAlchemy flushes the session first, and Django checks the deferred foreign keys of the tables written), in the order the rows were written, so a refusal anywhere in it runs none of them. Update data, as a hook returns it, cannot set a key or parent link: saved, it would write the row that key names, so it raises `UpsertValidationError`. A commit can still fail after them, from a serialization failure or a constraint your app defers itself, so a hook that must not run for a write that never lands belongs after your commit. Nothing caps how many items a write's lists carry, and `_meta.maxVisits` is unbounded unless you set it, so bound the size of a request (Strawberry's `MaxTokensLimiter`, or your server's body limit) and set `maxVisits` on a projection that recurses.
+A repo's `on_before_create` and `on_before_update` run before `can_create` and `can_update`, so a hook can fill in what the check reads, such as the caller's tenant. They are handed the client's data before anything has approved it: keep side effects, such as sending mail, for `on_after_*`, which run once the whole write has passed every check and the database has accepted it (SQLAlchemy flushes the session first, and Django checks the deferred foreign keys of the tables written), in the order the rows were written, so a refusal anywhere in it runs none of them. Update data, as a hook returns it, cannot set a key or parent link: saved, it would write the row that key names, so it raises `UpsertValidationError`. A commit can still fail after them, from a serialization failure or a constraint your app defers itself, so a hook that must not run for a write that never lands belongs after your commit. How many items a write carries is unbounded unless you set `max_write_items`, and so is `_meta.maxVisits`, so set them, bound the size of a request (Strawberry's `MaxTokensLimiter`, or your server's body limit), and set `maxVisits` on a projection that recurses.
 
 #### A write saves what it set
 
@@ -1583,6 +1585,69 @@ The whole payload is validated before the first write: operations the projection
 | Tortoise | `in_transaction()` on the connection the model's rows are written to: the router's `db_for_write`, else the model's own. |
 
 Django's `atomic()` and Tortoise's `in_transaction()` commit when they are the outermost transaction, and become a savepoint inside one you opened, such as `ATOMIC_REQUESTS`.
+
+`max_write_items=N` refuses a payload carrying more than `N` items with `UpsertValidationError`, before anything is written. The root is one, and so is each `apply_ref_list` item and each item of a list at any depth; a single link is not.
+
+#### Batched writes: `batch_writes`
+
+A write walks its payload depth first, and by default each item looks its row up, and writes it, as it is reached: one statement for each upsert's `where`, one for each item naming a row by `id`, and one for each row it creates, updates or links. With `batch_writes=True` the writer reads a list's rows together before its first item is written, and puts its writes off to write them together.
+
+##### Reading a list's rows together
+
+Before the first item of a list is written, the writer reads together what its items will look up:
+
+- The upserts that look up the same fields on the same model through the same repo, one statement for every 500 values: `(where…, parent key) IN (…)` under `scope_query`, with the same limits a write applies to the rows it finds. An upsert sending `null` in its `where` is looked up on its own.
+- The items naming their rows by `id`, one statement per model through `_get_many`.
+
+Each item then takes what was read for it. The items are processed as before: in order, each with its checks, hooks and link checks in the same order, and a write either lands whole or not at all.
+
+A row read early may no longer be the row a lookup would find by the time its item is reached, so a write forgets what it can have changed, and the items concerned look their rows up again:
+
+| The write | Looked up again |
+| --- | --- |
+| An update | Lookups on a field it set that hold the row's new values, and the lookups that had found the row |
+| A created row | Lookups holding its values, and a lookup by its key |
+| A row linked into or out of a reverse foreign key's list | Every lookup on that table |
+| A delete | Everything, as it can cascade anywhere |
+
+The values are compared in Python, as a collation may compare them: text folded for case, accents, width and trailing spaces. Two lookups in one list that differ but fold the same, a statement that reaches its limit, and a row that holds no lookup's values (the database compared them another way) leave those lookups to be made one by one. A row a hook writes itself, in `on_before_*` or a `can_*` check, is not seen: where a hook writes rows a later item of the same list looks up, leave `batch_writes` off or have `find_many_for_upsert` return `None` for those lookups.
+
+Overrides, on the repo of the model looked up:
+
+| Override | Used for |
+| --- | --- |
+| `find_many_for_upsert(model, lookups, info)` | The batched upsert lookup. Return one entry per lookup, in order: the rows it matches, two being enough to refuse it as ambiguous, or `None` to have it made by `find_for_upsert` when its item is reached. The rows returned are read again through `scope_query`, in one statement, so an override cannot hand a write a row the scope hides. `scoped(model, info)` is the query to start from. |
+| `_get_many(model, pks, info)` | The rows named by key. One entry per key, `None` for one not found; read through `scope_query`. |
+
+Either may be `async`, or the `_async` variant overridden, where the write is async. A repo that overrides only `find_for_upsert` or `_get` keeps them per row, called as each item is reached, since a batch would call them all before the first is written.
+
+##### Writing a write's rows together
+
+The rows a write updates, the links it adds and, where the database hands back the keys of a multi-row insert, the rows it creates are put off, and written together, one statement for each table and set of columns:
+
+| Put off | Django | SQLAlchemy | Tortoise |
+| --- | --- | --- | --- |
+| Updates | `bulk_update()`, one `UPDATE` for the rows of a model writing the same columns | the session's next flush, an `executemany` for the rows writing the same columns | `bulk_update()`, one `UPDATE` for the rows of a model writing the same fields, and one count of their keys |
+| Links to a many-to-many list | one insert for each link table, whatever rows it links | the session's next flush | one read of the links already there and one insert, for each relation |
+| Rows moved into a reverse foreign key's list | one `UPDATE` for each list, as `add()` makes it | the session's next flush | with the updates |
+| New rows | `bulk_create()`, one insert for each model, where the database returns the keys of a bulk insert | the session's next flush: one insert on PostgreSQL; on SQLite one for each row, which cannot return the keys of many in the order they were sent | not put off: each is inserted as it is created |
+
+What was put off is written, new rows first, then links, then updates:
+
+- before the next statement that reads runs on the write's connection, the write's own and its hooks' alike, so whatever reads, reads it. A transaction or savepoint a hook opens inside the write begins once what was put off is written, so a hook rolling its own back leaves the write's rows be. An insert that reads nothing does not wait for it. On SQLAlchemy this is the session's autoflush, so it needs a session that autoflushes;
+- before a row not inserted yet is needed by its key: to look up a reverse foreign key's items under it, to link it through a link model of your own, or to ask `authorize` about it;
+- before a row not inserted yet is handed to a repo hook the repo overrides (`on_before_create`, `on_inputs`, `can_*`), and before a new row's data refers to one;
+- as the write ends, before `on_after_*`.
+
+Each is written as the write would have written it alone: the columns it would have saved, with the `auto_now` columns stamped, and refused, as the write is refused, if a row it updates is gone. Some rows are written as each is reached all the same:
+
+- on Django and Tortoise, a row of a model that saves itself its own way: one overriding `save()`, with a `pre_save` or `post_save` receiver (a listener, on Tortoise), or, on Django, a multi-table row. SQLAlchemy's flush calls a mapper's `before_update` and `after_update` events for each row it writes, as before;
+- a row its repo writes its own way, through `_save`, `_create` or their `_async` variants, called for each row as before;
+- an update to a column a unique constraint or index covers, after what was put off is written, so a value an earlier item frees is free for a later one;
+- on Django, a link that an `m2m_changed` receiver hears; a link model of your own has its rows created as any other model's;
+- on Django, a new row of a model whose `objects` manager, or its queryset, overrides `create()` or `bulk_create()`.
+
+A write refused for two reasons may report the later one: what was put off is refused as it is written, after the checks of the items read since. A database error a hook catches is raised again at the next write, so the write is still refused; on SQLAlchemy the failed flush has rolled back the write's savepoint, and the write is refused at its next write. A row moved into a list a ref list names reads its previous holder as it is reached, which writes what was put off, so such a list gains less.
 
 #### Writes and read replicas
 

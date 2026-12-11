@@ -24,6 +24,10 @@ class Backend(Protocol):
         """Generate a Strawberry object type from an ORM model."""
         ...
 
+    def type_from_repo(self, model: Any, repo: Any, **kwargs: Any) -> Any:
+        """Generate a type whose ``scope_rows`` is *repo*'s ``scope_query``."""
+        ...
+
     def input(self, model: type, **kwargs: Any) -> Any:
         """Generate a Strawberry input type from an ORM model."""
         ...

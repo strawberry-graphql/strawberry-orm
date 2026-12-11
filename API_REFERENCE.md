@@ -38,7 +38,7 @@ Accepted by all three constructors.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `payload` | `None` | A [`PayloadPolicy`](#payloads); required before using `orm.payload`. |
-| `repos` | `{}` | `{model: AbstractRepo subclass}` for mutation authorization and lifecycle hooks. |
+| `repos` | `{}` | `{model: AbstractRepo subclass}` for mutation authorization and lifecycle hooks. Copied; a type built from a repo adds its model to the copy. |
 | `policy` | `None` | Deprecated `MutationPolicy`; use `repos` instead. |
 | `warn_missing_scope` | `True` | Warn when an `@orm.type` has no `scope_rows`. `STRAWBERRY_ORM_WARN_MISSING_SCOPE=0` turns it off when the option is not given. |
 | `warn_sensitive` | `True` | Warn when a sensitive-looking column is exposed. |
@@ -47,6 +47,8 @@ Accepted by all three constructors.
 | `enable_optimizer` | `True` | Mount the optimizer extension from `orm.schema()`. |
 | `strict_hints` | `True` | Raise at schema build when `using=` names a missing relation, or `scope=` sits on a non-relation. |
 | `batch_relations` | `True` | Collapse per-parent relation resolvers whose queries are identical apart from the parent key into one query. |
+| `batch_writes` | `False` | Read the rows a list's upserts match, and the rows its items name by key, together before its first item is written; put a write's updates, links and (where the database returns the keys of a bulk insert) new rows off, and write them together before the next read. See [Batched writes](docs/behavior.md#batched-writes-batch_writes). |
+| `max_write_items` | `None` | Cap the items one `apply_upsert` or `apply_ref_list` carries: the root, each `apply_ref_list` item, and each item of a list at any depth. Checked before anything is written; more raises `UpsertValidationError`. A positive `int`. |
 | `default_query_limit` | `None` | Cap each connection page (its size when `first`/`last` are not given), each generated root list, and each root list an `@orm.field.eager()` or `orm.field.lazy(filters=…, order=…)` resolver returns as a query, after its filter, order and scope. Nested relation lists, and a resolver's own query on a field with no generated filter or order, are not capped. |
 | `max_filter_depth` | `10` | Cap filter nesting: each `not`, `all` / `any` / `oneOf` entry and `object` hop is a level, the foreign-key shortcut included. |
 | `max_filter_branches` | `50` | Cap the `all` / `any` / `oneOf` entries across one filter argument, each reference to a variable included. |
@@ -108,11 +110,14 @@ orm.batching_extension() -> type[SchemaExtension]
 ## Types and inputs
 
 ```python
-orm.type(model, *, name=None, include=None, exclude=None,
+orm.type(model, *, repo=None, name=None, include=None, exclude=None,
          filters=None, order=None, group=None, aggregate=None)
+orm.type(RepoClass, *, name=None, ...)
 ```
 
 Class decorator mapping a model to a GraphQL type. `filters` / `order` / `group` / `aggregate` attach generated argument types to fields of this type. See [Defining types](README.md#ormtypemodel).
+
+Given an `AbstractRepo` subclass, first or as `repo=`, the type's `scope_rows` is the repo's `scope_query`, and the repo is registered for the model's writes unless `repos=` already gives it that repo. A repo passed first takes its model from its generic parameter (`AbstractRepo[Post]`) or `model` attribute; one bound to no model needs the model first and `repo=`, and a repo bound to another model is refused. Also refused, with `ValueError`: `repos=` naming a different repo for the model, an ORM created with `policy=`, and a class that defines or inherits `scope_rows`. An `async def scope_query` is refused with `TypeError`. A repo keeping the default `scope_query` adds no scope. One function serves every type built from the same repo and model, so several such types over one model are allowed. See [One scope for reads and writes](README.md#one-scope-for-reads-and-writes-ormtypepostrepo).
 
 `exclude=` cannot name a field the class inherits from a Strawberry type or interface, which Strawberry shows on every subclass; doing so raises `ValueError`. Declare such a column only on the types that show it.
 
@@ -403,7 +408,7 @@ Subclass per model and pass `repos={Model: MyRepo}` to authorize writes and hook
 | Hook | Signature |
 | --- | --- |
 | `model` | class attribute naming the model |
-| `scope_query` | `(query, info) -> query`; every row a write finds goes through it. Writes do not apply `scope_rows`, so mirror it here. It narrows with conditions: a limit, offset or fetch it adds is refused wherever a write looks a row up, since the lookup takes its own, and `.limit(0)`, `[:0]` or `.none()` hides every row |
+| `scope_query` | `(query, info) -> query`; every row a write finds goes through it. Writes do not apply `scope_rows`, so mirror it here, or build the model's type from the repo with `orm.type(RepoClass)`, which makes it the type's `scope_rows` too. It narrows with conditions: a limit, offset or fetch it adds is refused wherever a write looks a row up, since the lookup takes its own, and `.limit(0)`, `[:0]` or `.none()` hides every row |
 | `can_create` | `(data, info) -> bool` |
 | `can_update` | `(instance, data, info) -> bool` |
 | `can_delete` | `(instance, info) -> bool`; also asked for each row a library delete cascades to |
@@ -412,6 +417,9 @@ Subclass per model and pass `repos={Model: MyRepo}` to authorize writes and hook
 | `can_upsert` | `(instance, info) -> bool`, for a row an upsert matched |
 | `find_for_upsert` | `(model, query, info) -> instance \| None`; may be `async` on an async session |
 | `find_for_upsert_async` | `async (model, query, info) -> instance \| None` |
+| `find_many_for_upsert` | `(model, lookups, info) -> list[list[instance] \| None]`, with `batch_writes=True`: for the upserts of one list looking up the same fields, the rows each lookup matches, in order; `None` has that one made through `find_for_upsert` when its item is reached. The rows returned are read again through `scope_query`. The default reads them in one statement, or asks an override of `find_for_upsert` for each |
+| `find_many_for_upsert_async` | `async (model, lookups, info) -> list[list[instance] \| None]`; uses an override of `find_many_for_upsert` |
+| `scoped` | `(model, info) -> query`: every row of `model` under `scope_query`, as a query of the backend's own to build a lookup on |
 | `on_match` | `(instance, info) -> None`, once per matched row; may be `async` on an async session |
 | `on_before_create` | `(data, info) -> data` |
 | `on_after_create` | `(instance, info) -> None` |
@@ -422,7 +430,7 @@ Subclass per model and pass `repos={Model: MyRepo}` to authorize writes and hook
 
 A `can_*` hook allows with `True` and denies with `False` or `None`. Any other truthy value still allows but emits a `DeprecationWarning`. On an async SQLAlchemy session and on Tortoise a `can_*` hook may be `async`; a sync write that gets an awaitable raises `TypeError` instead of allowing. An `authorize=` callback on `apply_ref_list` or `apply_upsert` is checked in addition to these hooks, and follows the same rules. Both are asked about every model the row belongs to (the input's model, the row's own model, and their bases), each repo once, and the row must be one each of those models' repos' `scope_query` shows.
 
-The writes create, load, save and delete rows through `_create`, `_get`, `_save` and `_delete`, or their `*_async` variants. Override one of a pair: each `*_async` default calls an override of its sync counterpart, on an async SQLAlchemy session through `AsyncSession.run_sync`, so the override's `super()` calls work there too. A sync default called with an async session outside one raises `TypeError`; on Tortoise the sync defaults always do. The `_save` default saves a row a write read with an `UPDATE` of what the write set on it, every column assigned on it since the read and the columns the ORM stamps on a save, and refuses the write if no row has its key any more; an override that assigns a column and then calls `super()._save(instance, info)` has it saved, and one that saves the row itself has to do the same. Any other instance is saved as the ORM saves it. See [A write saves what it set](README.md#a-write-saves-what-it-set).
+The writes create, load, save and delete rows through `_create`, `_get`, `_save` and `_delete`, or their `*_async` variants. With `batch_writes=True` they load the rows a list's items name by key through `_get_many(model, pks, info) -> list[instance | None]`, one entry per key, read through `scope_query`; its default reads them in one statement, or asks an override of `_get` for each. Override one of a pair: each `*_async` default calls an override of its sync counterpart, on an async SQLAlchemy session through `AsyncSession.run_sync`, so the override's `super()` calls work there too. A sync default called with an async session outside one raises `TypeError`; on Tortoise the sync defaults always do. The `_save` default saves a row a write read with an `UPDATE` of what the write set on it, every column assigned on it since the read and the columns the ORM stamps on a save, and refuses the write if no row has its key any more; an override that assigns a column and then calls `super()._save(instance, info)` has it saved, and one that saves the row itself has to do the same. Any other instance is saved as the ORM saves it. See [A write saves what it set](README.md#a-write-saves-what-it-set).
 
 `MutationPolicy` is the deprecated predecessor. Pass `policy=` or `repos=`, not both; together they raise `ValueError`.
 
@@ -466,7 +474,7 @@ def scope_rows(cls, select, info):
     return select.where(Post.is_published.is_(True))
 ```
 
-Row-level access control. Applied wherever this model's rows load — as a root query, through a relation, during filter traversal, and when relations are read off rows already in memory. One per model. A limit, offset or fetch it adds is refused; `.limit(0)`, `[:0]` and `.none()` hide every row. See [`scope_rows`](README.md#scope_rows--one-model-one-type). Reads only: `apply_upsert` and `apply_ref_list` find rows through the model's repo, so give a writable model an `AbstractRepo` whose `scope_query` does the same. See [Writes do not apply `scope_rows`](README.md#writes-do-not-apply-scope_rows).
+Row-level access control. Applied wherever this model's rows load — as a root query, through a relation, during filter traversal, and when relations are read off rows already in memory. One per model. A limit, offset or fetch it adds is refused; `.limit(0)`, `[:0]` and `.none()` hide every row. See [`scope_rows`](README.md#scope_rows--one-model-one-type). Reads only: `apply_upsert` and `apply_ref_list` find rows through the model's repo, so give a writable model an `AbstractRepo` whose `scope_query` does the same, or build the type from the repo (`orm.type(RepoClass)`) so there is only `scope_query`. See [Writes do not apply `scope_rows`](README.md#writes-do-not-apply-scope_rows).
 
 ```python
 @classmethod

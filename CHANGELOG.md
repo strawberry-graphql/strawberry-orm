@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.37.0
+
+### Added
+
+- **A type built from its repo: `@orm.type(PostRepo)`, or `@orm.type(Post, repo=PostRepo)`.** The repo's `scope_query` becomes the type's `scope_rows`, so the rows a client reads are the rows `apply_upsert` and `apply_ref_list` can find, with no second method to keep in step. The repo is registered for the model's writes unless `repos=` already names it. Building is refused when `repos=` gives the model a different repo, when the ORM uses `policy=`, when the class defines or inherits `scope_rows`, and when `scope_query` is `async def`. One function serves every type built from the same repo and model, so several such types over one model are allowed. A repo keeping the default `scope_query` adds no scope, and the missing-scope warning names it.
+
+- **`batch_writes=True`: a list's lookups in one statement.** Before the first item of a list is written, the rows its upserts match are read in one statement for each model and set of `where` fields, and the rows its items name by `id` in one more, through the same `scope_query`. Items are still processed in order, with the same checks and hooks in the same order. A write that can change what a later item finds (an update to a field looked up by, a created row holding its values, a row moved into the list, a delete) has that item look its row up again. Off by default: a row an `on_before_*` or `can_*` hook writes is not seen by the lookups already read.
+- **`batch_writes=True`: a write's rows written together.** Updates, links and, where the database returns the keys of a bulk insert, new rows are put off and written together, one statement for each table and set of columns (Django `bulk_update()` and `bulk_create()`, Tortoise `bulk_update()`, SQLAlchemy's next flush), before the next statement that reads, before a row not inserted yet is needed by its key or handed to a hook the repo overrides, and as the write ends. Each row is written as it would have been alone, and refused alike if it is gone. On Django and Tortoise a row of a model that saves itself its own way (an overridden `save()`, save receivers, a Django multi-table row), and on every backend a row a repo's `_save` or `_create` writes, and an update to a column a unique constraint covers are still written as each is reached. A database error a hook catches is raised again at the write's next write.
+- **`AbstractRepo.find_many_for_upsert(model, lookups, info)` and `AbstractRepo._get_many(model, pks, info)`**, with `_async` variants: the batched lookups, to override. The rows an override of `find_many_for_upsert` returns are read again through `scope_query`. A repo overriding only `find_for_upsert` or `_get` keeps its per-row lookups.
+- **`AbstractRepo.scoped(model, info)`**: every row of the model under `scope_query`, as the backend's own query.
+- **`max_write_items=N`** refuses a write carrying more than `N` items, counted before anything is written: the root, each `apply_ref_list` item, and each item of a list at any depth.
+
+### Changed
+
+- **`repos=` is copied.** The ORM keeps its own dict, so a type built from a repo does not add to the one the app passed.
+
 ## 0.36.0
 
 ### Documentation

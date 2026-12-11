@@ -14,7 +14,8 @@ sync and async sessions.
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable, Generator, Iterator, Sequence
+import unicodedata
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -26,12 +27,16 @@ from strawberry.relay import GlobalID
 
 from strawberry_orm._quoting import quoted
 from strawberry_orm.backends._base import input_to_dict
-from strawberry_orm.repo import AbstractRepo, _allows, _require
+from strawberry_orm.repo import AbstractRepo, _allows, _overrides, _require
 
 _OPERATIONS = ("create", "update", "upsert", "unlink", "delete")
 _PLAIN_OPERATIONS = ("create", "update", "unlink", "delete")
 #: The ``on_after_*`` hooks a repo inherits, which do nothing.
 _NO_AFTER_HOOK = (AbstractRepo.on_after_create, AbstractRepo.on_after_update)
+#: The most values one batched lookup binds, across its columns.
+BATCH_VALUES = 500
+#: What a prefetched lookup holds when nothing was prefetched for it.
+_UNKNOWN = object()
 
 Steps = Generator[Any, Any, Any]
 
@@ -205,6 +210,105 @@ def _finds_its_own(repo: AbstractRepo) -> bool:
     )
 
 
+def _finds_many_its_own(repo: AbstractRepo) -> bool:
+    """Whether *repo* overrides how a list's upserts find their rows together."""
+    cls = type(repo)
+    return (
+        cls.find_many_for_upsert is not AbstractRepo.find_many_for_upsert
+        or cls.find_many_for_upsert_async is not AbstractRepo.find_many_for_upsert_async
+    )
+
+
+def _batches_finds(repo: AbstractRepo) -> bool:
+    """Whether a list's upsert lookups through *repo* can be made together.
+
+    Not when only the per-row lookup is overridden: it would be called for
+    every item before the first is written, where it is called as each is.
+    """
+    return _finds_many_its_own(repo) or not _finds_its_own(repo)
+
+
+def _batches_gets(repo: AbstractRepo) -> bool:
+    """Whether a list's rows named by key can be read through *repo* together."""
+    cls = type(repo)
+    own_get = (
+        cls._get is not AbstractRepo._get
+        or cls._get_async is not AbstractRepo._get_async
+    )
+    own_many = (
+        cls._get_many is not AbstractRepo._get_many
+        or cls._get_many_async is not AbstractRepo._get_many_async
+    )
+    return own_many or not own_get
+
+
+def loose_key(values: Iterable[Any]) -> tuple[Any, ...]:
+    """*values* as a database collation may compare them.
+
+    Text is folded for case, accents, width and trailing spaces, which the
+    collations of common databases ignore, so two values one of them takes
+    for the same are the same here; anything else is compared as it is.
+    """
+    return tuple(_loose(value) for value in values)
+
+
+def _loose(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    decomposed = unicodedata.normalize("NFKD", value)
+    bare = "".join(char for char in decomposed if not unicodedata.combining(char))
+    return ("text", bare.casefold().rstrip())
+
+
+def match_lookups(
+    lookups: Sequence[dict[str, Any]],
+    rows: Sequence[Any],
+    value_of: Callable[[Any, str], Any],
+    *,
+    limit: int,
+) -> list[list[Any] | None]:
+    """Hand each of *lookups* the *rows* a batched statement read for them all.
+
+    *rows* are those matching any lookup, read with *limit*; *value_of*
+    reads a field off one. Each row goes to the lookups whose values it
+    holds, compared as :func:`loose_key` compares them. A lookup gets
+    ``None``, to be made on its own, when the statement may have stopped at
+    its limit, when a row matches no lookup (the database compared values
+    in a way not foreseen here), or when it is one of several lookups that
+    differ but compare the same.
+    """
+    unknown: list[list[Any] | None] = [None] * len(lookups)
+    if not lookups or len(rows) >= limit:
+        return unknown
+    names = list(lookups[0])
+    exact: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+    keyed: dict[tuple[Any, ...], list[int]] = {}
+    clashing: set[tuple[Any, ...]] = set()
+    for index, lookup in enumerate(lookups):
+        values = tuple(lookup[name] for name in names)
+        key = loose_key(values)
+        if exact.setdefault(key, values) != values:
+            clashing.add(key)
+        keyed.setdefault(key, []).append(index)
+    found: list[list[Any] | None] = [[] for _ in lookups]
+    for row in rows:
+        try:
+            key = loose_key(value_of(row, name) for name in names)
+            indexes = keyed.get(key)
+        except TypeError:
+            indexes = None
+        if indexes is None:
+            return unknown
+        for index in indexes:
+            matched = found[index]
+            if matched is not None:
+                matched.append(row)
+    for key in clashing:
+        for index in keyed[key]:
+            found[index] = None
+    return found
+
+
 class UpsertWriter:
     """Validates and applies one nested write for a single call."""
 
@@ -221,6 +325,13 @@ class UpsertWriter:
         self._authorize = authorize
         self._repos: dict[type, AbstractRepo] = {}
         self._after: list[tuple[Callable[..., Any], Any]] = []
+        #: ``batch_writes``: the rows looked up for a list's items before
+        #: the first is written, by lookup, until each item takes its own.
+        self._batch = bool(getattr(backend, "_batch_writes", False))
+        self._prefetched = _Prefetched(backend, ops)
+        #: Items a write may carry, all its lists included (``max_write_items``).
+        self._max_items: int | None = getattr(backend, "_max_write_items", None)
+        self._items = 0
 
     # -- Entry points ----------------------------------------------------------
 
@@ -231,7 +342,18 @@ class UpsertWriter:
                 "apply_upsert() takes an input built by "
                 "orm.mutations.upsert_node_input()"
             )
+        self._items = 0
+        self._count_item()
         self._validate_upsert(payload, cls, (), None)
+
+    def _count_item(self) -> None:
+        """Count one more item, refusing a write carrying more than allowed."""
+        self._items += 1
+        if self._max_items is not None and self._items > self._max_items:
+            raise UpsertValidationError(
+                f"A write may carry at most {self._max_items} items, counting "
+                f"every list item and the root (max_write_items)"
+            )
 
     def apply_root(self, payload: Any) -> Steps:
         instance, _matched = yield from self._upsert(payload, type(payload), None)
@@ -246,7 +368,9 @@ class UpsertWriter:
                 f"{parent_model.__name__}.{spec.name} links a single row"
             )
         parent = _Parent(parent_model, spec)
+        self._items = 0
         for ref in refs:
+            self._count_item()
             ref_cls = type(ref)
             if getattr(ref_cls, "__relation_policy__", None) is not None:
                 self._validate_container(ref, ref_cls, (parent_model,), parent)
@@ -268,6 +392,7 @@ class UpsertWriter:
         of a row the repo cannot see; every other refusal raises.
         """
         parent = _Parent(type(parent_instance), spec, parent_instance)
+        prefetched = yield from self._prefetch(parent, refs, None)
         for ref in refs:
             if has_upsert(ref):
                 child, matched = yield from self._upsert(
@@ -280,6 +405,7 @@ class UpsertWriter:
                 yield from self._link(parent, child)
             else:
                 yield from self._apply_plain_ref(parent, *_plain_operation(ref))
+        self._forget(prefetched)
         yield from self._run_after_hooks()
 
     def _after_write(self, hook: Callable[..., Any], instance: Any) -> None:
@@ -292,6 +418,8 @@ class UpsertWriter:
             self._after.append((hook, instance))
 
     def _run_after_hooks(self) -> Steps:
+        # What ``batch_writes`` put off is written before anything is checked.
+        yield self._ops.flush()
         after, self._after = self._after, []
         if after:
             # The database checks some of the write only as it is flushed or
@@ -299,6 +427,183 @@ class UpsertWriter:
             yield self._ops.check_constraints()
         for hook, instance in after:
             yield hook(instance, self._info)
+
+    # -- Batched lookups (``batch_writes=True``) ---------------------------------
+    #
+    # Before the first item of a list is written, the rows its upserts match
+    # and the rows its items name by key are read together: one statement
+    # for each model, repo and set of fields looked up on, under the same
+    # scopes the item's own lookup applies. Each item takes what was read
+    # for it, and looks its row up itself when nothing was.
+    #
+    # What a write in between changes is not read again, so each write the
+    # walk makes forgets what it could have changed: the lookups whose fields
+    # an update set, those a created row matches, and the row written; a
+    # delete, which can cascade anywhere, forgets everything.
+
+    def _prefetch(
+        self, parent: _Parent, items: Sequence[Any], cls: type | None
+    ) -> Generator[Any, Any, list[tuple[Any, ...]]]:
+        """Read together the rows *items*, one list under *parent*, look up.
+
+        *cls* is the list's generated input type, or ``None`` for the items
+        of ``apply_ref_list``. Returns the keys read, for :meth:`_forget`.
+        """
+        if not self._batch or len(items) < 2:
+            return []
+        finds: dict[tuple[Any, ...], dict[tuple[Any, ...], dict[str, Any]]] = {}
+        gets: dict[type, dict[tuple[Any, ...], Any]] = {}
+        for item in items:
+            lookup = self._lookup_of(parent, item, cls)
+            if lookup is None:
+                continue
+            kind, model, query = lookup
+            if kind == "get":
+                if not _batches_gets(self._repo(model)):
+                    continue
+                key = ("get", model, query)
+                if _hashable(key) and query is not None:
+                    gets.setdefault(model, {})[key] = query
+                continue
+            repo = self._repo(model)
+            key = self._find_key(repo, model, query)
+            if key is None or not _batches_finds(repo):
+                continue
+            shape = (model, type(repo), repo.model, tuple(query))
+            finds.setdefault(shape, {})[key] = query
+        read: list[tuple[Any, ...]] = []
+        for (model, *_repo, names), queries in finds.items():
+            if len(queries) < 2:
+                continue
+            repo = self._repo(model)
+            for chunk in _chunks(list(queries.items()), BATCH_VALUES // len(names)):
+                found = yield self._ops.find_many(
+                    repo, model, [query for _key, query in chunk]
+                )
+                reread = _finds_many_its_own(repo)
+                for (key, _query), rows in zip(chunk, found, strict=True):
+                    if rows is not None:
+                        self._prefetched.put(key, rows)
+                        read.append(key)
+                if reread:
+                    # Read again through scope_query, as an override's row is.
+                    yield from self._prefetch_gets(
+                        model,
+                        {
+                            ("get", model, self._ops.pk_value(row)): (
+                                self._ops.pk_value(row)
+                            )
+                            for _key, _query in chunk
+                            for row in self._prefetched.get(_key) or ()
+                        },
+                        read,
+                    )
+        for model, keyed in gets.items():
+            if len(keyed) >= 2:
+                yield from self._prefetch_gets(model, keyed, read)
+        return read
+
+    def _prefetch_gets(
+        self, model: type, keyed: dict[tuple[Any, ...], Any], read: list[Any]
+    ) -> Steps:
+        keyed = {key: pk for key, pk in keyed.items() if key not in self._prefetched}
+        repo = self._repo(model)
+        for chunk in _chunks(list(keyed.items()), BATCH_VALUES):
+            found = yield self._ops.get_many(repo, model, [pk for _key, pk in chunk])
+            for (key, _pk), row in zip(chunk, found, strict=True):
+                self._prefetched.put(key, [] if row is None else [row])
+                read.append(key)
+
+    def _lookup_of(
+        self, parent: _Parent, item: Any, cls: type | None
+    ) -> tuple[str, type, Any] | None:
+        """What *item* looks its row up by, if anything: a key or an upsert's query."""
+        if cls is None:
+            if has_upsert(item):
+                return self._upsert_lookup(parent, item.upsert, type(item.upsert))
+            operation, value = _plain_operation(item)
+            model = parent.spec.related_model
+        else:
+            operation, value = _selected_operation(item, cls)
+            if operation == "upsert":
+                return self._upsert_lookup(
+                    parent, value, _declared_fields(cls)["upsert"]
+                )
+            model = cls.__orm_model__  # type: ignore[attr-defined]
+        if operation == "create":
+            return None
+        try:
+            # An id no row can have is refused when its item is reached.
+            return "get", model, self._pk(value.id, model)
+        except UpsertValidationError:
+            return None
+
+    def _upsert_lookup(
+        self, parent: _Parent, payload: Any, cls: type
+    ) -> tuple[str, type, Any]:
+        query = dict(self._where_values(payload, cls))
+        query.update(self._ops.parent_scope(parent.instance, parent.spec))
+        return "find", cls.__orm_model__, query  # type: ignore[attr-defined]
+
+    def _find_key(
+        self, repo: AbstractRepo, model: type, query: dict[str, Any]
+    ) -> tuple[Any, ...] | None:
+        """What tells an upsert's lookup from another's, if it can be read in a batch.
+
+        Not one testing a field for ``None``, which a batch's ``IN`` cannot.
+        """
+        if not self._batch or any(value is None for value in query.values()):
+            return None
+        key = ("find", model, type(repo), repo.model, tuple(sorted(query.items())))
+        return key if _hashable(key) else None
+
+    def _take(self, key: tuple[Any, ...] | None) -> Any:
+        """The rows read for *key* before its item was reached, once, or ``_UNKNOWN``."""
+        if key is None or not self._prefetched:
+            return _UNKNOWN
+        return self._prefetched.pop(key, _UNKNOWN)
+
+    def _forget(self, keys: Iterable[tuple[Any, ...]]) -> None:
+        for key in keys:
+            self._prefetched.pop(key, None)
+
+    def _wrote(
+        self,
+        instance: Any,
+        names: Iterable[str] | None = None,
+        *,
+        relinked: bool = False,
+    ) -> None:
+        """Forget what writing *instance* can have changed.
+
+        *names* are the fields an update set, ``None`` for a created row;
+        *relinked* says the update pointed one of its links elsewhere, which
+        may set a key it holds.
+        """
+        if self._prefetched:
+            self._prefetched.wrote(instance, names, relinked=relinked)
+
+    def _holds_key(self, parent: _Parent, child: Any) -> bool:
+        """Whether *child* already holds the key linking it into *parent*'s list."""
+        if not self._prefetched or parent.spec.relation_mode != "reverse_fk":
+            return False
+        scope = self._ops.parent_scope(parent.instance, parent.spec)
+        missing = object()
+        return all(
+            getattr(child, name, missing) == value for name, value in scope.items()
+        )
+
+    def _relinked(self, parent: _Parent, child: Any) -> None:
+        """Forget what linking *child* into *parent*'s list, or out of it, changed.
+
+        Only a reverse foreign key's list sets a field on *child*: its key.
+        """
+        if self._prefetched and parent.spec.relation_mode == "reverse_fk":
+            self._wrote(
+                child,
+                self._ops.parent_scope(parent.instance, parent.spec).keys(),
+                relinked=True,
+            )
 
     # -- Validation (no I/O) ---------------------------------------------------
 
@@ -395,6 +700,7 @@ class UpsertWriter:
                 )
             child_parent = _Parent(model, spec)
             for item in value:
+                self._count_item()
                 self._validate_container(item, fields[name], path, child_parent)
 
     def _validate_container(
@@ -579,6 +885,7 @@ class UpsertWriter:
         )
         if not apart:
             return loaded, []
+        yield from self._settle(row)
         holders = yield self._ops.holders(row, list(apart))
         beside = [holder for holder in holders if not issubclass(holder, loaded)]
         below = [holder for holder in holders if holder not in beside]
@@ -631,7 +938,11 @@ class UpsertWriter:
 
     def _get(self, model: type, pk: Any) -> Generator[Any, Any, tuple[type, Any]]:
         """The *model* row *pk* names, if the repos let the caller see it, and its owner."""
-        row = yield self._ops.get(self._repo(model), model, pk)
+        found = self._take(("get", model, pk))
+        if found is _UNKNOWN:
+            row = yield self._ops.get(self._repo(model), model, pk)
+        else:
+            row = found[0] if found else None
         return (yield from self._owned(model, row))
 
     def _concerned(
@@ -658,10 +969,30 @@ class UpsertWriter:
                 )
             own = [loaded]
             if subclasses:
+                yield from self._settle(row)
                 own = (yield self._ops.holders(row, subclasses)) or own
             for found in own:
                 models = [*models, *self._backend.models_inherited(found)]
         return list(dict.fromkeys(models))
+
+    def _settle(self, *values: Any) -> Steps:
+        """Write what ``batch_writes`` put off, if one of *values* is a row not written yet.
+
+        Such a row has no key until it is, so it is written before anything
+        reads its key or hands it to code of yours. A ``dict`` among *values*,
+        a create's data, is looked through.
+        """
+        pending = self._ops.is_pending
+        for value in values:
+            held = value.values() if isinstance(value, dict) else (value,)
+            if any(pending(row) for row in held):
+                yield self._ops.flush()
+                return
+
+    def _settle_for(self, repo: AbstractRepo, method: str, *values: Any) -> Steps:
+        """:meth:`_settle`, before *repo*'s *method* is called, if it is the repo's own."""
+        if _overrides(repo, method):
+            yield from self._settle(*values)
 
     def _check_repos(self, models: list[type], method: str, *args: Any) -> Steps:
         """Ask *method* of the repo of each of *models*, each repo once."""
@@ -671,6 +1002,7 @@ class UpsertWriter:
             if (type(repo), repo.model) in asked:
                 continue
             asked.append((type(repo), repo.model))
+            yield from self._settle_for(repo, method, *args)
             allowed = yield getattr(repo, method)(*args, self._info)
             _require(allowed, f"AbstractRepo.{method}")
 
@@ -695,6 +1027,8 @@ class UpsertWriter:
         regardless of case or padding; and never about a row the repos hide.
         Without a row, a create, it is told ``None``.
         """
+        if row is not None and self._authorize is not None:
+            yield from self._settle(row)
         pk = None if row is None else self._ops.pk_value(row)
         for asked in models:
             if not (yield from self._authorized(action, asked, pk)):
@@ -718,8 +1052,14 @@ class UpsertWriter:
             query.update(self._ops.parent_scope(parent.instance, parent.spec))
 
         repo = self._repo(model)
-        found = yield self._ops.find(repo, model, query)
-        if found is not None and _finds_its_own(repo):
+        prefetched = self._take(self._find_key(repo, model, query))
+        if prefetched is _UNKNOWN:
+            found = yield self._ops.find(repo, model, query)
+            found_its_own = _finds_its_own(repo)
+        else:
+            found = self._backend._single_upsert_match(model, prefetched)
+            found_its_own = _finds_many_its_own(repo)
+        if found is not None and found_its_own:
             # Every row a write finds goes through scope_query, the rows an
             # override of find_for_upsert finds included.
             owner, instance = yield from self._get(model, self._ops.pk_value(found))
@@ -786,10 +1126,12 @@ class UpsertWriter:
         models = yield from self._concerned(model)
         yield from self._check_allowed("create", models)
         repo = self._repo(model)
+        yield from self._settle_for(repo, "on_before_create", data)
         data = yield repo.on_before_create(data, self._info)
         self._check_makes_its_model(model, data)
         yield from self._check_repos(models, "can_create", data)
         instance = yield self._ops.create(repo, model, data)
+        self._wrote(instance)
         for spec, target, holder in linked:
             targets = yield from self._concerned(spec.related_model, target)
             yield from self._check_repos(
@@ -812,6 +1154,7 @@ class UpsertWriter:
         """
         inputs = _inputs(payload, cls)
         if inputs:
+            yield from self._settle_for(repo, "on_inputs", instance)
             yield repo.on_inputs(instance, inputs, self._info)
 
     def _update(
@@ -829,10 +1172,12 @@ class UpsertWriter:
             setattr(instance, name, value)
 
         replaced: list[Any] = []
+        relinked = False
         for name, spec in cls.__orm_relations__.items():  # type: ignore[attr-defined]
             link = getattr(payload, name, strawberry.UNSET)
             if spec.kind != "single" or not _is_set(link):
                 continue
+            relinked = True
             target, found = yield from self._link_target(link, fields[name])
             previous = yield self._ops.load_attr(instance, name)
             if not self._same_row(previous, target):
@@ -862,6 +1207,7 @@ class UpsertWriter:
 
         # Saved before the old targets go, so a cascade cannot take this row too.
         yield self._ops.save(repo, instance, data.keys())
+        self._wrote(instance, data.keys(), relinked=relinked)
         for held_by, previous, held in replaced:
             yield from self._delete_replaced(held_by, previous, held)
         self._after_write(repo.on_after_update, instance)
@@ -896,9 +1242,14 @@ class UpsertWriter:
                 continue
             if created:
                 self._ops.init_collection(instance, name)
+            if items and spec.relation_mode == "reverse_fk":
+                # The items are looked up, and written, under the row's key.
+                yield from self._settle(instance)
             parent = _Parent(model, spec, instance)
+            prefetched = yield from self._prefetch(parent, items, fields[name])
             for item in items:
                 yield from self._apply_item(parent, item, fields[name])
+            self._forget(prefetched)
 
     def _apply_item(self, parent: _Parent, item: Any, cls: type) -> Steps:
         operation, value = _selected_operation(item, cls)
@@ -943,12 +1294,15 @@ class UpsertWriter:
                 },
                 **self._ops.parent_assignment(parent.instance, parent.spec),
             }
+            yield from self._settle_for(repo, "on_before_create", data)
             data = yield repo.on_before_create(data, self._info)
             self._check_makes_its_model(model, data)
             yield from self._check_repos(models, "can_create", data)
             child = yield self._ops.create(repo, model, data)
+            self._wrote(child)
             self._after_write(repo.on_after_create, child)
             if inputs:
+                yield from self._settle_for(repo, "on_inputs", child)
                 yield repo.on_inputs(child, inputs, self._info)
             yield from self._check_joined(parent, child)
         elif operation == "update":
@@ -969,6 +1323,7 @@ class UpsertWriter:
                 for name, field_value in data.items():
                     setattr(child, name, field_value)
                 yield self._ops.save(repo, child, data.keys())
+                self._wrote(child, data.keys())
                 self._after_write(repo.on_after_update, child)
         else:
             pk = self._pk(value.id, model)
@@ -1029,12 +1384,17 @@ class UpsertWriter:
         any create, unless the caller already sees one linking the two.
         """
         link = self._link_model(parent)
+        if link is not None:
+            yield from self._settle(parent.instance, child)
         if link is not None and not (yield from self._links(parent, child)):
             models = self._backend.models_inherited(link)
             yield from self._check_allowed("create", models)
             data = self._ops.link_values(parent.instance, parent.spec, child)
             yield from self._check_repos(models, "can_create", data)
+        held = self._holds_key(parent, child)
         yield self._ops.link(parent.instance, parent.spec, child)
+        if not held:
+            self._relinked(parent, child)
 
     def _link_model(self, parent: _Parent) -> type | None:
         """The model *parent*'s link rows are rows of, if ``authorize`` or a repo has a say.
@@ -1172,6 +1532,7 @@ class UpsertWriter:
                 yield from self._check_deleted(type(link), link)
                 yield from self._check_cascade(type(link), link)
             yield self._ops.unlink(parent.instance, parent.spec, child)
+            self._relinked(parent, child)
         else:
             yield from self._delete_instance(owner, child, models, parent, links)
 
@@ -1192,6 +1553,8 @@ class UpsertWriter:
         yield from self._check_repos(models, "can_delete", instance)
         yield from self._check_cascade(model, instance, links)
         yield repo.on_before_delete(instance, self._info)
+        # A delete can cascade to any table, which nothing here follows.
+        self._prefetched = _Prefetched(self._backend, self._ops)
         if parent is None or parent.spec.relation_mode == "reverse_fk":
             yield self._ops.delete(repo, instance)
         elif parent.spec.deletes_orphans:
@@ -1297,7 +1660,13 @@ class UpsertWriter:
         return (yield from self._update_by_id(value, fields["update"])), True
 
     def _same_row(self, previous: Any, target: Any) -> bool:
-        return previous is not None and (
+        if previous is None:
+            return False
+        if previous is target:
+            return True
+        pending = self._ops.is_pending
+        # A row not written yet is no other row.
+        return not (pending(previous) or pending(target)) and (
             self._ops.pk_value(previous) == self._ops.pk_value(target)
         )
 
@@ -1306,3 +1675,134 @@ class UpsertWriter:
         if _is_set(sent):
             return getattr(sent, "value", sent)
         return cls.__relation_policy__["default_on_replace"]  # type: ignore[attr-defined]
+
+
+class _Prefetched:
+    """Rows read for a list's items before each is reached, by lookup.
+
+    Indexed by the row each holds and by the fields each lookup is on, so
+    a write forgets what it can have changed without going through them all.
+    """
+
+    def __init__(self, backend: Any, ops: Any) -> None:
+        self._backend = backend
+        self._ops = ops
+        self._families: dict[type, type] = {}
+        self._rows: dict[tuple[Any, ...], list[Any]] = {}
+        self._by_row: dict[tuple[type, Any], set[tuple[Any, ...]]] = {}
+        self._by_key: dict[tuple[type, Any], set[tuple[Any, ...]]] = {}
+        self._by_shape: dict[
+            tuple[type, tuple[str, ...]], dict[tuple[Any, ...], set[tuple[Any, ...]]]
+        ] = {}
+
+    def __bool__(self) -> bool:
+        return bool(self._rows)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._rows
+
+    def get(self, key: tuple[Any, ...], default: Any = None) -> Any:
+        return self._rows.get(key, default)
+
+    def family(self, model: type) -> type:
+        """The base of *model*'s hierarchy, whose table every row of it is in."""
+        found = self._families.get(model)
+        if found is None:
+            found = self._families[model] = self._backend.models_inherited(model)[0]
+        return found
+
+    def _pk(self, row: Any) -> Any:
+        if self._ops.is_pending(row):
+            return None
+        try:
+            return self._ops.pk_value(row)
+        except TypeError:  # an SQLAlchemy row not flushed yet has no key
+            return None
+
+    def _indexes(
+        self, key: tuple[Any, ...], rows: list[Any]
+    ) -> Iterator[set[tuple[Any, ...]]]:
+        family = self.family(key[1])
+        for row in rows:
+            yield self._by_row.setdefault((family, self._pk(row)), set())
+        if key[0] == "get":
+            yield self._by_key.setdefault((family, key[2]), set())
+        else:
+            fields = key[4]
+            shape = tuple(name for name, _value in fields)
+            by_values = self._by_shape.setdefault((family, shape), {})
+            yield by_values.setdefault(loose_key(v for _n, v in fields), set())
+
+    def put(self, key: tuple[Any, ...], rows: list[Any]) -> None:
+        self.pop(key, None)
+        self._rows[key] = rows
+        for index in self._indexes(key, rows):
+            index.add(key)
+
+    def pop(self, key: tuple[Any, ...], default: Any) -> Any:
+        rows = self._rows.pop(key, _UNKNOWN)
+        if rows is _UNKNOWN:
+            return default
+        for index in self._indexes(key, rows):
+            index.discard(key)
+        return rows
+
+    def _drop(self, keys: Iterable[tuple[Any, ...]]) -> None:
+        for key in list(keys):
+            self.pop(key, None)
+
+    def wrote(
+        self, instance: Any, names: Iterable[str] | None, *, relinked: bool
+    ) -> None:
+        """Forget the rows read for lookups writing *instance* can have changed.
+
+        Those holding the row itself; for a created row, a key it takes; and
+        each lookup on fields the write set that the row now holds the values
+        of, compared as :func:`loose_key` compares them. A row not holding a
+        field's value yet, or *relinked*, is taken to match.
+        """
+        family = self.family(type(instance))
+        pk = self._pk(instance)
+        if pk is not None:
+            self._drop(self._by_row.get((family, pk), ()))
+            if names is None:
+                self._drop(self._by_key.get((family, pk), ()))
+        elif names is None:
+            # A row created without its key yet may take any key no row held.
+            for (held_by, _pk), keys in list(self._by_key.items()):
+                if held_by is family:
+                    self._drop([key for key in keys if not self._rows.get(key)])
+        changed = None if names is None else set(names)
+        for (held_by, shape), by_values in list(self._by_shape.items()):
+            if held_by is not family:
+                continue
+            if changed is not None and not relinked and not changed.intersection(shape):
+                continue
+            values = None if relinked else self._values(instance, shape)
+            if values is None:
+                for keys in list(by_values.values()):
+                    self._drop(keys)
+            else:
+                self._drop(by_values.get(loose_key(values), ()))
+
+    def _values(self, instance: Any, shape: tuple[str, ...]) -> list[Any] | None:
+        """What *instance* holds for *shape*'s fields; ``None`` if it lacks any."""
+        values = [
+            self._pk(instance) if name == "id" else getattr(instance, name, None)
+            for name in shape
+        ]
+        return None if any(value is None for value in values) else values
+
+
+def _hashable(value: Any) -> bool:
+    try:
+        hash(value)
+    except TypeError:
+        return False
+    return True
+
+
+def _chunks(items: list[Any], size: int) -> Iterator[list[Any]]:
+    size = max(1, size)
+    for start in range(0, len(items), size):
+        yield items[start : start + size]

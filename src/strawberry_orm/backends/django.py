@@ -34,6 +34,7 @@ from strawberry_orm.lazy_resolution import _QUERY_SCOPED, reads_relation
 from strawberry_orm.leaf_fields import is_default_relay_id
 from strawberry_orm.optimizer import OptimizerExtension
 from strawberry_orm.optimizer.planning import Planner, Relation, cast_type_name
+from strawberry_orm.repo import _overrides
 from strawberry_orm.upserts import is_writing, writing
 
 from ._base import (
@@ -43,6 +44,7 @@ from ._base import (
     BaseBackend,
     driver_errors,
     extract_element_type,
+    inserts_only,
     invoke_custom_callback,
     key_in_range,
     model_is_type_of,
@@ -504,6 +506,7 @@ class DjangoBackend(BaseBackend):
                 _reads_where_writes_go(),
                 _write_errors(),
                 transaction.atomic(using=using),
+                writer._ops.deferring(),
             ):
                 run_steps(writer.apply_refs(instance, spec, refs))
 
@@ -526,13 +529,14 @@ class DjangoBackend(BaseBackend):
                 _reads_where_writes_go(),
                 _write_errors(),
                 transaction.atomic(using=router.db_for_write(model)),
+                writer._ops.deferring(),
             ):
                 return run_steps(writer.apply_root(payload))
 
         return run_sync(apply, thread_sensitive=True)
 
     def _upsert_ops(self, info: Any) -> Any:
-        return _DjangoUpsertOps(info)
+        return _DjangoUpsertOps(info, defer=self._batch_writes)
 
     def _upsert_relation_spec(self, model: type, field: str) -> Any:
         from strawberry_orm.mutations import _django_relation_specs
@@ -600,6 +604,65 @@ class DjangoBackend(BaseBackend):
     ) -> Any:
         return await run_sync(
             self._find_for_upsert, repo, model, query, info, thread_sensitive=True
+        )
+
+    def _write_rows(self, model: type) -> Any:
+        return model._default_manager.all()
+
+    def _find_many_for_upsert(
+        self, repo: Any, model: type, lookups: list[dict[str, Any]], info: Any
+    ) -> Any:
+        from functools import reduce
+        from operator import or_
+
+        from django.db.models import Q
+
+        from strawberry_orm.upserts import match_lookups
+
+        names = list(lookups[0])
+        if len(names) == 1:
+            (name,) = self._upsert_lookup_kwargs({names[0]: None})
+            matched = Q(**{f"{name}__in": [lookup[names[0]] for lookup in lookups]})
+        else:
+            matched = reduce(
+                or_, (Q(**self._upsert_lookup_kwargs(lookup)) for lookup in lookups)
+            )
+        rows = self.call_repo_scope(repo, model._default_manager.all(), info)
+        rows = self._scope_writes(rows.filter(matched), repo, model, info)
+        limit = self._batch_limit(lookups)
+        return match_lookups(
+            lookups,
+            list(rows[:limit]),
+            lambda row, name: row.pk if name == "id" else getattr(row, name),
+            limit=limit,
+        )
+
+    async def _find_many_for_upsert_async(
+        self, repo: Any, model: type, lookups: list[dict[str, Any]], info: Any
+    ) -> Any:
+        return await run_sync(
+            self._find_many_for_upsert,
+            repo,
+            model,
+            lookups,
+            info,
+            thread_sensitive=True,
+        )
+
+    def _get_many(self, repo: Any, model: type, pks: list[Any], info: Any) -> Any:
+        rows = self.call_repo_scope(repo, model.objects.all(), info).filter(pk__in=pks)
+        found, unknown = self._rows_by_key(
+            repo, model, pks, list(rows[: self._batch_limit(pks)]), lambda row: row.pk
+        )
+        for index in unknown:
+            found[index] = repo._get(model, pks[index], info)
+        return found
+
+    async def _get_many_async(
+        self, repo: Any, model: type, pks: list[Any], info: Any
+    ) -> Any:
+        return await run_sync(
+            self._get_many, repo, model, pks, info, thread_sensitive=True
         )
 
     # -- Query application ----------------------------------------------------
@@ -2328,11 +2391,13 @@ class _DjangoUpsertOps:
     ``sync_to_async`` call.
     """
 
-    def __init__(self, info: Any) -> None:
+    def __init__(self, info: Any, *, defer: bool = False) -> None:
         self._info = info
         #: The tables written on each database; ``None`` once a row was
         #: deleted, which can leave its key behind in any table.
         self._written: dict[str, set[str] | None] = {}
+        #: ``batch_writes``: the writes put off until a statement runs.
+        self._deferred = _DeferredWrites() if defer else None
 
     # -- Repo-backed reads and writes ----------------------------------------
 
@@ -2344,8 +2409,20 @@ class _DjangoUpsertOps:
     def get(self, repo: Any, model: type, pk: Any) -> Any:
         return _read_for_write(repo._get(model, pk, self._info))
 
+    def find_many(
+        self, repo: Any, model: type, lookups: list[dict[str, Any]]
+    ) -> list[list[Any] | None]:
+        found = repo.find_many_for_upsert(
+            model, [_aware_values(model, lookup) for lookup in lookups], self._info
+        )
+        return _read_many_for_write(found)
+
+    def get_many(self, repo: Any, model: type, pks: list[Any]) -> list[Any]:
+        return [_read_for_write(row) for row in repo._get_many(model, pks, self._info)]
+
     def holders(self, row: Any, models: list[type]) -> list[type]:
         """Those of *models*, multi-table children of *row*'s root model, holding *row*."""
+        self._settle(row)
         root = _root_model(type(row))
         pk = getattr(row, root._meta.pk.attname)
         return [
@@ -2357,20 +2434,80 @@ class _DjangoUpsertOps:
         ]
 
     def create(self, repo: Any, model: type, data: dict[str, Any]) -> Any:
-        instance = repo._create(model, _aware_values(model, data), self._info)
+        data = _aware_values(model, data)
+        deferred = self._deferred
+        if deferred is not None and not _overrides(repo, "_create"):
+            if any(deferred.is_pending(value) for value in data.values()):
+                deferred.flush()
+            if _bulk_creatable(model):
+                instance = model(**data)
+                deferred.creates[id(instance)] = instance
+                self._wrote(instance)
+                return instance
+        instance = repo._create(model, data, self._info)
         self._wrote(instance)
         return instance
 
     def save(self, repo: Any, instance: Any, names: Iterable[str]) -> None:
         """Save *instance*, on which the write set the attributes *names*."""
+        deferred = self._deferred
+        self._settle(instance)
         write_record(instance, _columns).names.update(names)
         _aware_row(instance)
-        repo._save(instance, self._info)
+        if (
+            deferred is not None
+            and not _overrides(repo, "_save")
+            and _bulk_writable(type(instance))
+            and not _takes_unique(instance, deferred)
+        ):
+            deferred.save(instance)
+        else:
+            repo._save(instance, self._info)
         self._wrote(instance)
 
     def delete(self, repo: Any, instance: Any) -> None:
+        self._settle(instance)
         self._written[_written_db(instance)] = None
         repo._delete(instance, self._info)
+
+    # -- batch_writes --------------------------------------------------------
+
+    def is_pending(self, value: Any) -> bool:
+        """Whether *value* is a row ``batch_writes`` has yet to insert."""
+        return self._deferred is not None and self._deferred.is_pending(value)
+
+    def flush(self) -> None:
+        """Write what ``batch_writes`` put off."""
+        if self._deferred is not None:
+            self._deferred.flush()
+
+    @contextmanager
+    def deferring(self) -> Any:
+        """Write what was put off before any statement runs, and as the write ends.
+
+        So every read, the write's own and its hooks', sees it, as on a
+        session that autoflushes.
+        """
+        deferred = self._deferred
+        if deferred is None:
+            yield
+            return
+        from contextlib import ExitStack
+
+        from django.db import connections
+
+        with ExitStack() as stack:
+            for alias in connections:
+                stack.enter_context(
+                    connections[alias].execute_wrapper(deferred.before_statement)
+                )
+            yield
+            deferred.flush()
+
+    def _settle(self, *rows: Any) -> None:
+        """Write what was put off if one of *rows* is a row not inserted yet."""
+        if any(self.is_pending(row) for row in rows):
+            self.flush()
 
     def cascaded(self, row: Any) -> list[Any]:
         """The rows deleting *row* deletes with it, each read as its root model.
@@ -2379,6 +2516,7 @@ class _DjangoUpsertOps:
         model's reads hold, and *row*'s are *row*; an auto-created
         many-to-many table's rows are links, of no model.
         """
+        self._settle(row)
         collector = _EveryRowCollector(_written_db(row), origin=row)
         collector.collect([row])
         root = _root_model(type(row))
@@ -2422,14 +2560,24 @@ class _DjangoUpsertOps:
     def link(self, parent: Any, spec: Any, child: Any) -> None:
         if spec.relation_mode == "reverse_fk" and self._is_child(parent, spec, child):
             return
+        deferred = self._deferred
+        if deferred is not None and (
+            spec.relation_mode == "reverse_fk"
+            or _bulk_linkable(getattr(type(parent), spec.name).through)
+        ):
+            deferred.link(parent, spec.name, child)
+            return
+        self._settle(parent, child)
         getattr(parent, spec.name).add(child)
 
     def unlink(self, parent: Any, spec: Any, child: Any) -> None:
+        self._settle(parent, child)
         getattr(parent, spec.name).remove(child)
 
     def link_model(self, parent: Any, spec: Any) -> type | None:
         """The ``through`` model of many-to-many relation *spec*, unless auto-created."""
-        through = getattr(parent, spec.name).through
+        # Read off the class: a row not inserted yet has no manager to ask.
+        through = getattr(type(parent), spec.name).through
         return None if through._meta.auto_created else through
 
     def link_values(self, parent: Any, spec: Any, child: Any) -> dict[str, Any]:
@@ -2439,6 +2587,7 @@ class _DjangoUpsertOps:
 
     def link_rows(self, parent: Any, spec: Any, child: Any) -> list[Any]:
         """The ``through`` rows linking *child* to *parent*, as ``remove()`` finds them."""
+        self._settle(parent, child)
         manager = getattr(parent, spec.name)
         rows = manager.through._default_manager.using(_written_db(parent))
         return list(rows.filter(**self.link_values(parent, spec, child)))
@@ -2446,6 +2595,7 @@ class _DjangoUpsertOps:
     def is_member(self, parent: Any, spec: Any, child: Any) -> bool:
         if spec.relation_mode == "reverse_fk":
             return self._is_child(parent, spec, child)
+        self._settle(parent, child)
         return getattr(parent, spec.name).filter(pk=child.pk).exists()
 
     def previous_parent(self, parent: Any, spec: Any, child: Any) -> Any:
@@ -2463,6 +2613,7 @@ class _DjangoUpsertOps:
     def parent_scope(self, parent: Any, spec: Any) -> dict[str, Any]:
         if spec.relation_mode != "reverse_fk":
             return {}
+        self._settle(parent)
         foreign_key = self._foreign_key(spec)
         return {foreign_key.attname: getattr(parent, foreign_key.target_field.attname)}
 
@@ -2474,6 +2625,7 @@ class _DjangoUpsertOps:
     # -- Keys ----------------------------------------------------------------
 
     def pk_value(self, instance: Any) -> Any:
+        self._settle(instance)
         return instance.pk
 
     def coerce_pk(self, model: type, value: Any) -> Any:
@@ -2503,6 +2655,283 @@ class _DjangoUpsertOps:
             getattr(child, child_key) == value
             for child_key, value in self.parent_scope(parent, spec).items()
         )
+
+
+#: The methods a save goes through; a model overriding one saves its own way.
+_SAVE_METHODS = (
+    "save",
+    "save_base",
+    "_save_table",
+    "_save_parents",
+    "_do_update",
+    "_do_insert",
+)
+
+
+def _bulk_writable(model: type) -> bool:
+    """Whether *model*'s rows can be saved together, as ``save()`` would save each.
+
+    Not where ``save()`` does more than write the row: a model overriding
+    it, or a ``pre_save`` or ``post_save`` receiver. Nor a multi-table row,
+    which is a row of each of its tables.
+    """
+    from django.db.models import signals
+
+    meta = model._meta  # type: ignore[attr-defined]
+    if meta.parents or any(
+        getattr(model, name, None) is not getattr(Model, name, None)
+        for name in _SAVE_METHODS
+    ):
+        return False
+    return not (
+        signals.pre_save.has_listeners(model) or signals.post_save.has_listeners(model)
+    )
+
+
+def _bulk_creatable(model: type) -> bool:
+    """Whether *model*'s new rows can be inserted together, keys and all.
+
+    As ``AbstractRepo._create`` inserts each: through ``objects``, unless
+    that manager, or its queryset, creates rows its own way; and only where
+    the database hands back the keys of a bulk insert.
+    """
+    from django.db import connections, router
+    from django.db.models.manager import BaseManager
+
+    manager = getattr(model, "objects", None)
+    if manager is None or not _bulk_writable(model):
+        return False
+    queryset = manager._queryset_class
+    if (
+        queryset.create is not QuerySet.create
+        or queryset.bulk_create is not QuerySet.bulk_create
+    ):
+        return False
+    for cls in type(manager).__mro__:
+        if cls is BaseManager:
+            break
+        # A manager made by ``from_queryset()`` only hands its queryset's on.
+        if "_queryset_class" not in vars(cls) and (
+            "create" in vars(cls) or "bulk_create" in vars(cls)
+        ):
+            return False
+    features = connections[router.db_for_write(model)].features
+    return bool(features.can_return_rows_from_bulk_insert)
+
+
+def _bulk_linkable(through: type) -> bool:
+    """Whether links through *through* can be added together, as ``add()`` adds each.
+
+    Only an auto-created table's, whose ``m2m_changed`` receivers would
+    otherwise be told of them in one go.
+    """
+    from django.db.models import signals
+
+    return bool(
+        through._meta.auto_created  # type: ignore[attr-defined]
+        and not signals.m2m_changed.has_listeners(through)
+    )
+
+
+class _DeferredWrites:
+    """The inserts, links and updates ``batch_writes`` puts off, written together.
+
+    They are written before the next statement runs on any connection of
+    the write's thread, so whatever reads, reads them; when code of yours is
+    handed a row not inserted yet; and as the write ends. Inserts go first,
+    then links, as a link names the rows it joins; then updates.
+    """
+
+    def __init__(self) -> None:
+        self.creates: dict[int, Any] = {}
+        self._saves: dict[int, Any] = {}
+        self._saved: dict[tuple[type, Any], int] = {}
+        self._links: dict[tuple[int, str], tuple[Any, str, dict[int, Any]]] = {}
+        self._flushing = False
+        self._failed: BaseException | None = None
+
+    def is_pending(self, value: Any) -> bool:
+        return self.creates.get(id(value)) is value
+
+    def save(self, instance: Any) -> None:
+        key = (type(instance), instance.pk)
+        held = self._saved.get(key)
+        if held is not None and held != id(instance):
+            # Another object for the same row: each is saved in turn.
+            self.flush()
+        self._saves[id(instance)] = instance
+        self._saved[key] = id(instance)
+
+    def link(self, parent: Any, name: str, child: Any) -> None:
+        _parent, _name, children = self._links.setdefault(
+            (id(parent), name), (parent, name, {})
+        )
+        children[id(child)] = child
+
+    def before_statement(
+        self,
+        execute: Callable[..., Any],
+        sql: str,
+        params: Any,
+        many: bool,
+        context: Any,
+    ) -> Any:
+        if (
+            not self._flushing
+            and (self.creates or self._saves or self._links)
+            and not inserts_only(sql)
+        ):
+            self.flush()
+        return execute(sql, params, many, context)
+
+    def flush(self) -> None:
+        if self._failed is not None:
+            # Raised again: a hook of yours may have caught it.
+            raise self._failed
+        if self._flushing or not (self.creates or self._saves or self._links):
+            return
+        creates, self.creates = self.creates, {}
+        saves, self._saves, self._saved = self._saves, {}, {}
+        links, self._links = self._links, {}
+        self._flushing = True
+        try:
+            _insert_together(list(creates.values()))
+            _link_together(list(links.values()))
+            _save_together(list(saves.values()))
+        except BaseException as exc:
+            self._failed = exc
+            raise
+        finally:
+            self._flushing = False
+
+
+def _takes_unique(instance: Any, deferred: _DeferredWrites) -> bool:
+    """Whether saving *instance* writes a column a unique constraint covers.
+
+    Such a save is not put off: an update freeing a value another row of the
+    write then takes is written first, as it would be alone.
+    """
+    unique = _unique_columns(type(instance))
+    if unique is None:
+        return True
+    written = _fields_to_save(instance)
+    written.update(
+        field.attname
+        for field in _written_fields(type(instance))
+        if field.is_relation
+        and field.is_cached(instance)
+        and deferred.is_pending(getattr(instance, field.name))
+    )
+    return bool(unique & written)
+
+
+def _unique_columns(model: type) -> frozenset[str] | None:
+    """The columns of *model* a unique constraint covers, by attribute name.
+
+    ``None`` when one covers an expression, which any column may change.
+    """
+    if model in _UNIQUE_COLUMNS:
+        return _UNIQUE_COLUMNS[model]
+    from django.db.models import UniqueConstraint
+
+    meta = model._meta  # type: ignore[attr-defined]
+    names = {
+        field.name
+        for field in meta.concrete_fields
+        if field.unique and not field.primary_key
+    }
+    for together in meta.unique_together:
+        names.update(together)
+    unique: frozenset[str] | None = None
+    constraints = [c for c in meta.constraints if isinstance(c, UniqueConstraint)]
+    if not any(constraint.expressions for constraint in constraints):
+        for constraint in constraints:
+            names.update(constraint.fields)
+        unique = frozenset(meta.get_field(name).attname for name in names)
+    _UNIQUE_COLUMNS[model] = unique
+    return unique
+
+
+_UNIQUE_COLUMNS: dict[type, frozenset[str] | None] = {}
+
+
+def _insert_together(rows: list[Any]) -> None:
+    """Insert *rows*, one statement for each model's, in the order they were made."""
+    by_model: dict[type, list[Any]] = {}
+    for row in rows:
+        by_model.setdefault(type(row), []).append(row)
+    for model, made in by_model.items():
+        model.objects.bulk_create(made)  # type: ignore[attr-defined]
+
+
+def _link_together(links: list[tuple[Any, str, dict[int, Any]]]) -> None:
+    """Add each parent's *links*, as ``add()`` adds them.
+
+    A many-to-many relation's links, those ``add()`` would insert without
+    reading the table first, go in one insert for each link table, whatever
+    rows they link; the rest are added a parent at a time.
+    """
+    from django.db import router
+
+    together: dict[tuple[type, str, str, str], dict[tuple[Any, Any], None]] = {}
+    for parent, name, children in links:
+        manager = getattr(parent, name)
+        through = getattr(manager, "through", None)
+        if through is not None and not manager.symmetrical:
+            db = router.db_for_write(through, instance=parent)
+            source, target = manager.source_field_name, manager.target_field_name
+            if manager._get_add_plan(db, source)[2]:
+                rows = together.setdefault((through, db, source, target), {})
+                for key in manager._get_target_ids(target, list(children.values())):
+                    rows[(manager.related_val[0], key)] = None
+                continue
+        manager.add(*children.values())
+    for (through, db, source, target), rows in together.items():
+        through._default_manager.using(db).bulk_create(  # type: ignore[attr-defined]
+            [
+                through(**{f"{source}_id": held_by, f"{target}_id": held})
+                for held_by, held in rows
+            ],
+            ignore_conflicts=True,
+        )
+
+
+def _save_together(rows: list[Any]) -> None:
+    """Save *rows* as ``save_changes`` saves each: one ``UPDATE`` for those alike.
+
+    Rows of one model on one database writing the same columns are updated
+    together, their ``auto_now`` columns stamped as ``save()`` stamps them;
+    the update is refused, as ``save()`` refuses one, if any row's key is
+    gone. A row alike no other is saved by ``save_changes`` itself.
+    """
+    from django.db import DatabaseError
+
+    groups: dict[tuple[type, str, frozenset[str]], list[Any]] = {}
+    for row in rows:
+        # A link set to a row inserted since takes its key, as ``save()`` takes it.
+        row._prepare_related_fields_for_save(operation_name="save")
+        fields = frozenset(_fields_to_save(row))
+        groups.setdefault((type(row), _written_db(row), fields), []).append(row)
+    for (model, using, fields), alike in groups.items():
+        if len(alike) == 1 or not fields:
+            for row in alike:
+                save_changes(row)
+            continue
+        stamped = [
+            field
+            for field in _written_fields(model)
+            if getattr(field, "auto_now", False) and field.attname in fields
+        ]
+        for row in alike:
+            for field in stamped:
+                setattr(row, field.attname, field.pre_save(row, False))
+        updated = model._base_manager.using(using).bulk_update(  # type: ignore[attr-defined]
+            alike, sorted(fields)
+        )
+        if updated != len(alike):
+            raise DatabaseError("Save with update_fields did not affect any rows.")
+        for row in alike:
+            renew_record(row, _columns)
 
 
 # ---------------------------------------------------------------------------
@@ -3029,6 +3458,20 @@ def _columns(row: Any) -> dict[str, Any]:
     }
 
 
+def _read_many_for_write(found: Any) -> Any:
+    """What ``find_many_for_upsert`` returned, each row read for a write.
+
+    Anything other than a list, an awaitable a sync write refuses among
+    them, is returned as it is.
+    """
+    if not isinstance(found, list):
+        return found
+    return [
+        rows if rows is None else [_read_for_write(row) for row in rows]
+        for rows in found
+    ]
+
+
 def _read_for_write(row: Any) -> Any:
     """*row*, read for a write, with what it holds kept to save only what changes.
 
@@ -3051,6 +3494,14 @@ def save_changes(instance: Any) -> None:
     if record is None:
         instance.save()
         return
+    instance.save(update_fields=_fields_to_save(instance))
+    renew_record(instance, _columns)
+
+
+def _fields_to_save(instance: Any) -> set[str]:
+    """The columns ``save_changes`` writes of *instance*, a row a write read."""
+    record = read_record(instance)
+    assert record is not None
     names = record.names
     fields = record.changed(_columns(instance))
     fields.update(
@@ -3060,8 +3511,7 @@ def save_changes(instance: Any) -> None:
         or field.attname in names
         or getattr(field, "auto_now", False)
     )
-    instance.save(update_fields=fields)
-    renew_record(instance, _columns)
+    return fields
 
 
 def _aware_row(instance: Any) -> None:

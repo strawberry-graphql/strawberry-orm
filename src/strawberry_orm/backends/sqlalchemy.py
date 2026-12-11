@@ -772,8 +772,9 @@ class SQLAlchemyBackend(BaseBackend):
         with (
             _reads_where_writes_go(session, model),
             _database_errors(WRITE_REFUSED),
-            session.begin_nested(),
+            session.begin_nested() as savepoint,
         ):
+            writer._ops.write_in(savepoint)
             return run_sync(writer.apply_root(payload))
 
     async def _apply_upsert_async(self, session: Any, writer: Any, payload: Any) -> Any:
@@ -782,7 +783,8 @@ class SQLAlchemyBackend(BaseBackend):
         writer.validate_root(payload)
         model = type(payload).__orm_model__
         with _reads_where_writes_go(session, model), _database_errors(WRITE_REFUSED):
-            async with session.begin_nested():
+            async with session.begin_nested() as savepoint:
+                writer._ops.write_in(savepoint)
                 return await run_async(writer.apply_root(payload))
 
     def _upsert_ops(self, info: Any) -> Any:
@@ -865,6 +867,105 @@ class SQLAlchemyBackend(BaseBackend):
         session = self._get_session(info)
         rows = await session.execute(self._upsert_lookup(repo, model, query, info))
         return self._single_upsert_match(model, list(rows.scalars().all()))
+
+    def _write_rows(self, model: type) -> Any:
+        from sqlalchemy import select
+
+        return select(model)
+
+    def _upsert_lookup_many(
+        self, repo: Any, model: type, lookups: list[dict[str, Any]], info: Any
+    ) -> Any:
+        """``_upsert_lookup`` for every one of *lookups*, which share their fields."""
+        from sqlalchemy import select, tuple_
+
+        from strawberry_orm.repo import _get_sa_pk_column
+
+        names = list(lookups[0])
+        columns = [
+            _get_sa_pk_column(model) if name == "id" else getattr(model, name)
+            for name in names
+        ]
+        if len(columns) == 1:
+            matched = columns[0].in_([lookup[names[0]] for lookup in lookups])
+        else:
+            matched = tuple_(*columns).in_(
+                [tuple(lookup[name] for name in names) for lookup in lookups]
+            )
+        stmt = self.call_repo_scope(repo, select(model).where(matched), info)
+        stmt = self._scope_writes(stmt, repo, model, info)
+        return stmt.limit(self._batch_limit(lookups))
+
+    def _matched_lookups(
+        self, model: type, lookups: list[dict[str, Any]], rows: list[Any]
+    ) -> list[list[Any] | None]:
+        from strawberry_orm.upserts import match_lookups
+
+        def value_of(row: Any, name: str) -> Any:
+            if name == "id":
+                identity = sa_inspect(row).identity
+                return identity[0] if len(identity) == 1 else identity
+            return getattr(row, name)
+
+        return match_lookups(lookups, rows, value_of, limit=self._batch_limit(lookups))
+
+    def _find_many_for_upsert(
+        self, repo: Any, model: type, lookups: list[dict[str, Any]], info: Any
+    ) -> Any:
+        session = self._get_session(info)
+        if self._is_async_session(session):
+            return self._find_many_for_upsert_async(repo, model, lookups, info)
+        stmt = self._upsert_lookup_many(repo, model, lookups, info)
+        rows = list(session.execute(stmt).scalars().all())
+        return self._matched_lookups(model, lookups, rows)
+
+    async def _find_many_for_upsert_async(
+        self, repo: Any, model: type, lookups: list[dict[str, Any]], info: Any
+    ) -> Any:
+        session = self._get_session(info)
+        if not self._is_async_session(session):
+            return self._find_many_for_upsert(repo, model, lookups, info)
+        stmt = self._upsert_lookup_many(repo, model, lookups, info)
+        rows = list((await session.execute(stmt)).scalars().all())
+        return self._matched_lookups(model, lookups, rows)
+
+    def _get_many_stmt(self, repo: Any, model: type, pks: list[Any], info: Any) -> Any:
+        from sqlalchemy import select
+
+        from strawberry_orm.repo import _get_sa_pk_column
+
+        stmt = select(model).where(_get_sa_pk_column(model).in_(pks))
+        return self.call_repo_scope(repo, stmt, info).limit(self._batch_limit(pks))
+
+    def _get_many(self, repo: Any, model: type, pks: list[Any], info: Any) -> Any:
+        from strawberry_orm.repo import _sa_sync_session
+
+        if len(sa_inspect(model).primary_key) != 1:
+            return [repo._get(model, pk, info) for pk in pks]
+        session = _sa_sync_session(self, info)
+        rows = list(
+            session.execute(self._get_many_stmt(repo, model, pks, info)).scalars().all()
+        )
+        found, unknown = self._rows_by_key(repo, model, pks, rows, _sa_identity)
+        for index in unknown:
+            found[index] = repo._get(model, pks[index], info)
+        return found
+
+    async def _get_many_async(
+        self, repo: Any, model: type, pks: list[Any], info: Any
+    ) -> Any:
+        session = self._get_session(info)
+        if not self._is_async_session(session):
+            return self._get_many(repo, model, pks, info)
+        if len(sa_inspect(model).primary_key) != 1:
+            return [await repo._get_async(model, pk, info) for pk in pks]
+        result = await session.execute(self._get_many_stmt(repo, model, pks, info))
+        found, unknown = self._rows_by_key(
+            repo, model, pks, list(result.scalars().all()), _sa_identity
+        )
+        for index in unknown:
+            found[index] = await repo._get_async(model, pks[index], info)
+        return found
 
     # -- Query application ----------------------------------------------------
 
@@ -2289,8 +2390,9 @@ class SQLAlchemyBackend(BaseBackend):
         with (
             _reads_where_writes_go(session, type(instance)),
             _database_errors(WRITE_REFUSED),
-            session.begin_nested(),
+            session.begin_nested() as savepoint,
         ):
+            writer._ops.write_in(savepoint)
             run_sync(writer.apply_refs(instance, spec, refs))
 
     async def _apply_ref_list_async(
@@ -2311,8 +2413,57 @@ class SQLAlchemyBackend(BaseBackend):
             _reads_where_writes_go(session, type(instance)),
             _database_errors(WRITE_REFUSED),
         ):
-            async with session.begin_nested():
+            async with session.begin_nested() as savepoint:
+                writer._ops.write_in(savepoint)
                 await run_async(writer.apply_refs(instance, spec, refs))
+
+
+def _changes_unique(instance: Any, names: Iterable[str]) -> bool:
+    """Whether saving *instance* writes a column a unique constraint or index covers.
+
+    Such a save is not left for later: an update freeing a value another
+    row of the write then takes is written first, as it would be alone.
+    """
+    state = sa_inspect(instance)
+    unique = _unique_attrs(state.mapper)
+    if unique is None:
+        return True
+    named = set(names)
+    return any(key in named or state.attrs[key].history.has_changes() for key in unique)
+
+
+def _unique_attrs(mapper: Any) -> frozenset[str] | None:
+    """The attributes of *mapper* on columns a unique constraint or index covers.
+
+    ``None`` when an index covers an expression, which any column may change.
+    """
+    if mapper in _UNIQUE_ATTRS:
+        return _UNIQUE_ATTRS[mapper]
+    from sqlalchemy import Column, UniqueConstraint
+
+    columns: set[Any] = set()
+    expression = False
+    for table in mapper.tables:
+        columns.update(column for column in table.columns if column.unique)
+        for constraint in table.constraints:
+            if isinstance(constraint, UniqueConstraint):
+                columns.update(constraint.columns)
+        for index in table.indexes:
+            if index.unique:
+                expression |= not all(isinstance(e, Column) for e in index.expressions)
+                columns.update(index.columns)
+    unique = None
+    if not expression:
+        unique = frozenset(
+            prop.key
+            for prop in mapper.column_attrs
+            if any(column in columns for column in prop.columns)
+        )
+    _UNIQUE_ATTRS[mapper] = unique
+    return unique
+
+
+_UNIQUE_ATTRS: dict[Any, frozenset[str] | None] = {}
 
 
 class _SQLAlchemyUpsertOps:
@@ -2326,6 +2477,36 @@ class _SQLAlchemyUpsertOps:
         self._session = session
         self._info = info
         self._async = backend._is_async_session(session)
+        self._sync_session = session.sync_session if self._async else session
+        #: ``batch_writes``: a row the write updates is flushed with the next
+        #: statement the session runs, or as the write ends, not on its own.
+        #: Only where the session flushes before it reads, so every read,
+        #: the write's lookups and its hooks' queries, sees it.
+        self._defer_saves = backend._batch_writes and bool(
+            getattr(self._sync_session, "autoflush", False)
+        )
+        #: The savepoint the write runs in, once it has begun.
+        self._savepoint: Any = None
+
+    def write_in(self, savepoint: Any) -> None:
+        """Run the write in *savepoint*, the session's or an async session's."""
+        self._savepoint = getattr(savepoint, "sync_transaction", savepoint)
+
+    def _refuse_once_rolled_back(self, *rows: Any) -> None:
+        """Refuse the write once a flush failing under a hook that caught it rolled it back.
+
+        The session rolls the savepoint back as the flush fails, so a row
+        the write went on to add, or change, would be left to the session's
+        next flush, outside it. Those of *rows* the write changed are read
+        again.
+        """
+        if self._savepoint is None or self._savepoint.is_active:
+            return
+        for row in rows:
+            state = sa_inspect(row, raiseerr=False)
+            if state is not None and state.persistent:
+                self._sync_session.expire(row)
+        raise ValueError(WRITE_REFUSED)
 
     # -- Repo-backed reads and writes ----------------------------------------
 
@@ -2338,6 +2519,16 @@ class _SQLAlchemyUpsertOps:
         if self._async:
             return repo._get_async(model, pk, self._info)
         return repo._get(model, pk, self._info)
+
+    def find_many(self, repo: Any, model: type, lookups: list[dict[str, Any]]) -> Any:
+        if self._async:
+            return repo.find_many_for_upsert_async(model, lookups, self._info)
+        return repo.find_many_for_upsert(model, lookups, self._info)
+
+    def get_many(self, repo: Any, model: type, pks: list[Any]) -> Any:
+        if self._async:
+            return repo._get_many_async(model, pks, self._info)
+        return repo._get_many(model, pks, self._info)
 
     def holders(self, row: Any, models: list[type]) -> Any:
         """Those of *models*, joined-table subclasses of *row*'s class, holding *row*."""
@@ -2365,45 +2556,88 @@ class _SQLAlchemyUpsertOps:
         ]
 
     def create(self, repo: Any, model: type, data: dict[str, Any]) -> Any:
-        self._refuse_a_held_key(model, data)
+        from strawberry_orm.repo import _overrides
+
+        self._refuse_once_rolled_back()
+        if self._refuse_a_held_key(model, data) and not (
+            _overrides(repo, "_create") or _overrides(repo, "_create_async")
+        ):
+            # ``batch_writes``: inserted with the session's next flush.
+            instance = model(**data)
+            self._sync_session.add(instance)
+            return instance
         if self._async:
             return repo._create_async(model, data, self._info)
         return repo._create(model, data, self._info)
 
-    def _refuse_a_held_key(self, model: type, data: dict[str, Any]) -> None:
+    # -- batch_writes --------------------------------------------------------
+
+    def is_pending(self, value: Any) -> bool:
+        """Whether *value* is a row ``batch_writes`` has yet to insert."""
+        from sqlalchemy.orm.state import InstanceState
+
+        if not self._defer_saves:
+            return False
+        state = sa_inspect(value, raiseerr=False)
+        return isinstance(state, InstanceState) and state.pending
+
+    def flush(self) -> Any:
+        """Write what ``batch_writes`` left to the session's next flush."""
+        self._refuse_once_rolled_back()
+        if not self._defer_saves:
+            return None
+        return self._session.flush()
+
+    def _refuse_a_held_key(self, model: type, data: dict[str, Any]) -> bool:
         """Refuse a new row taking the key of a row the session holds.
 
         Its insert fails, after SQLAlchemy warns naming both rows by address:
-        a new ``__warningregistry__`` entry for every attempt.
+        a new ``__warningregistry__`` entry for every attempt. Whether the
+        row can be left to the session's next flush, with ``batch_writes``:
+        only one given no key, which no other new row can take first.
         """
         mapper = sa_inspect(model)
         key = [
             data.get(mapper.get_property_by_column(c).key) for c in mapper.primary_key
         ]
         if None in key:
-            return
+            return self._defer_saves
         held = self._session.identity_map.get(mapper.identity_key_from_primary_key(key))
         if held is not None and held not in self._session.deleted:
             raise ValueError(WRITE_REFUSED)
+        return False
 
     def save(self, repo: Any, instance: Any, names: Iterable[str]) -> Any:
         """Save *instance*, on which the write set the attributes *names*.
 
         The unit of work writes only the columns whose value changed, so a
         column set to the value it was read with is flagged, to write it over
-        whatever the database holds by then.
+        whatever the database holds by then. With ``batch_writes`` a row of
+        the write's session is left to its next flush, unless the repo saves
+        rows its own way.
         """
         from sqlalchemy.orm.attributes import flag_modified
 
+        from strawberry_orm.repo import _overrides
+
+        self._refuse_once_rolled_back(instance)
         columns = sa_inspect(instance).mapper.column_attrs
         for name in names:
             if name in columns:
                 flag_modified(instance, name)
+        if (
+            self._defer_saves
+            and sa_inspect(instance).session is self._sync_session
+            and not (_overrides(repo, "_save") or _overrides(repo, "_save_async"))
+            and not _changes_unique(instance, names)
+        ):
+            return None
         if self._async:
             return repo._save_async(instance, self._info)
         return repo._save(instance, self._info)
 
     def delete(self, repo: Any, instance: Any) -> Any:
+        self._refuse_once_rolled_back()
         if self._async:
             return repo._delete_async(instance, self._info)
         return repo._delete(instance, self._info)
@@ -2439,6 +2673,7 @@ class _SQLAlchemyUpsertOps:
             set_committed_value(instance, name, [])
 
     def link(self, parent: Any, spec: Any, child: Any) -> Any:
+        self._refuse_once_rolled_back()
         if spec.relation_mode == "reverse_fk":
             if not self._is_child(parent, spec, child):
                 for name, value in self.parent_assignment(parent, spec).items():
@@ -2452,6 +2687,7 @@ class _SQLAlchemyUpsertOps:
         return self._with_loaded(parent, spec.name, append)
 
     def unlink(self, parent: Any, spec: Any, child: Any) -> Any:
+        self._refuse_once_rolled_back()
         if spec.relation_mode == "reverse_fk":
             for name in self.parent_assignment(parent, spec):
                 setattr(child, name, None)
@@ -2675,6 +2911,11 @@ class _SQLAlchemyUpsertOps:
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
+
+
+def _sa_identity(row: Any) -> Any:
+    identity = sa_inspect(row).identity
+    return identity[0] if len(identity) == 1 else identity
 
 
 def _sa_cascaded(session: Any, row: Any) -> list[Any]:

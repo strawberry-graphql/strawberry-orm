@@ -8,7 +8,7 @@ import inspect
 import re
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from decimal import Decimal
 from functools import wraps
 from types import SimpleNamespace
@@ -33,7 +33,8 @@ from strawberry_orm.filters import (
 from strawberry_orm.lazy_resolution import reads_relation
 from strawberry_orm.optimizer import OptimizerExtension
 from strawberry_orm.optimizer.planning import Planner, Relation, cast_type_name
-from strawberry_orm.upserts import is_writing, writing
+from strawberry_orm.repo import _overrides
+from strawberry_orm.upserts import _chunks, is_writing, writing
 
 from ._base import (
     SCOPE_LIMIT_REFUSED,
@@ -42,6 +43,7 @@ from ._base import (
     BaseBackend,
     driver_errors,
     extract_element_type,
+    inserts_only,
     invoke_custom_callback,
     key_in_range,
     model_is_type_of,
@@ -773,7 +775,10 @@ class TortoiseBackend(BaseBackend):
         writer = self._ref_list_writer(instance, field, refs, info, authorize)
         spec = self._upsert_relation_spec(type(instance), field)
         with _reads_where_writes_go(), _write_errors():
-            async with in_transaction(_write_connection(type(instance))):
+            async with (
+                in_transaction(_write_connection(type(instance))) as client,
+                writer._ops.deferring(client),
+            ):
                 await run_async(writer.apply_refs(instance, spec, refs))
 
     # -- Upserts -------------------------------------------------------------
@@ -789,11 +794,14 @@ class TortoiseBackend(BaseBackend):
         writer.validate_root(payload)
         model = type(payload).__orm_model__
         with _reads_where_writes_go(), _write_errors():
-            async with in_transaction(_write_connection(model)):
+            async with (
+                in_transaction(_write_connection(model)) as client,
+                writer._ops.deferring(client),
+            ):
                 return await run_async(writer.apply_root(payload))
 
     def _upsert_ops(self, info: Any) -> Any:
-        return _TortoiseUpsertOps(info)
+        return _TortoiseUpsertOps(info, defer=self._batch_writes)
 
     def _upsert_relation_spec(self, model: type, field: str) -> Any:
         from strawberry_orm.mutations import _tortoise_relation_specs
@@ -812,6 +820,63 @@ class TortoiseBackend(BaseBackend):
             **self._upsert_lookup_kwargs(query)
         )
         return self._single_upsert_match(model, list(await rows.limit(2)))
+
+    def _write_rows(self, model: type) -> Any:
+        return model.all()
+
+    def _find_many_for_upsert(
+        self, repo: Any, model: type, lookups: list[dict[str, Any]], info: Any
+    ) -> Any:
+        return self._find_many_for_upsert_async(repo, model, lookups, info)
+
+    async def _find_many_for_upsert_async(
+        self, repo: Any, model: type, lookups: list[dict[str, Any]], info: Any
+    ) -> Any:
+        from tortoise.expressions import Q
+
+        from strawberry_orm.upserts import match_lookups
+
+        names = list(lookups[0])
+        rows = self.call_repo_scope(repo, model.all(), info)
+        if len(names) == 1:
+            (name,) = self._upsert_lookup_kwargs({names[0]: None})
+            rows = rows.filter(
+                **{f"{name}__in": [lookup[names[0]] for lookup in lookups]}
+            )
+        else:
+            rows = rows.filter(
+                Q(
+                    *(Q(**self._upsert_lookup_kwargs(lookup)) for lookup in lookups),
+                    join_type="OR",
+                )
+            )
+        limit = self._batch_limit(lookups)
+        return match_lookups(
+            lookups,
+            list(await rows.limit(limit)),
+            lambda row, name: row.pk if name == "id" else getattr(row, name),
+            limit=limit,
+        )
+
+    def _get_many(self, repo: Any, model: type, pks: list[Any], info: Any) -> Any:
+        raise TypeError(
+            "Tortoise backend is async-only; override _get_many_async instead"
+        )
+
+    async def _get_many_async(
+        self, repo: Any, model: type, pks: list[Any], info: Any
+    ) -> Any:
+        rows = self.call_repo_scope(repo, model.all(), info).filter(pk__in=pks)
+        found, unknown = self._rows_by_key(
+            repo,
+            model,
+            pks,
+            list(await rows.limit(self._batch_limit(pks))),
+            lambda row: row.pk,
+        )
+        for index in unknown:
+            found[index] = await repo._get_async(model, pks[index], info)
+        return found
 
     # -- Grouping / aggregation -----------------------------------------------
 
@@ -1455,6 +1520,276 @@ def _read_for_write(row: Any) -> Any:
     return row
 
 
+def _bulk_writable(model: type) -> bool:
+    """Whether *model*'s rows can be saved together, as ``save()`` would save each.
+
+    Not where ``save()`` does more than write the row: a model overriding
+    it, or a ``pre_save`` or ``post_save`` listener.
+    """
+    from tortoise.signals import Signals
+
+    if model.save is not Model.save:  # type: ignore[attr-defined]
+        return False
+    listeners = Model._listeners  # type: ignore[attr-defined]
+    return not any(
+        listeners.get(signal, {}).get(model)
+        for signal in (Signals.pre_save, Signals.post_save)
+    )
+
+
+def _unique_fields(model: type) -> frozenset[str]:
+    """The fields of *model* a unique constraint covers, as saves name them."""
+    found = _UNIQUE_FIELDS.get(model)
+    if found is not None:
+        return found
+    meta = model._meta  # type: ignore[attr-defined]
+    fields_map = meta.fields_map
+    relations = meta.fk_fields | meta.o2o_fields
+    names = {
+        name
+        for name in _written_fields(model)
+        if getattr(fields_map[name], "unique", False)
+    }
+    for together in meta.unique_together or ():
+        names.update(
+            fields_map[name].source_field if name in relations else name
+            for name in together
+        )
+    found = _UNIQUE_FIELDS[model] = frozenset(names)
+    return found
+
+
+_UNIQUE_FIELDS: dict[type, frozenset[str]] = {}
+
+#: The calls a Tortoise client runs a statement with.
+_EXECUTES = (
+    "execute_query",
+    "execute_query_dict",
+    "execute_insert",
+    "execute_many",
+    "execute_script",
+)
+
+
+class _DeferredWrites:
+    """The links and updates ``batch_writes`` puts off, written together.
+
+    They are written before the next statement runs on the write's
+    transaction, so whatever reads, reads them, and as the write ends.
+    """
+
+    def __init__(self) -> None:
+        #: Each row to save, whether as ``save_changes`` saves it, and the
+        #: fields to write besides.
+        self._saves: dict[int, tuple[Any, bool, set[str]]] = {}
+        self._saved: dict[tuple[type, Any], int] = {}
+        self._links: dict[tuple[int, str], tuple[Any, str, dict[int, Any]]] = {}
+        self._flushing = False
+        self._failed: BaseException | None = None
+
+    async def save(self, instance: Any, fields: set[str] | None) -> None:
+        """Save *instance* as ``save_changes`` would, or only its *fields*."""
+        key = (type(instance), instance.pk)
+        held = self._saved.get(key)
+        if held is not None and held != id(instance):
+            # Another object for the same row: each is saved in turn.
+            await self.flush()
+        _row, full, extra = self._saves.get(id(instance), (instance, False, set()))
+        self._saves[id(instance)] = (
+            instance,
+            full or fields is None,
+            extra | (fields or set()),
+        )
+        self._saved[key] = id(instance)
+
+    def link(self, parent: Any, name: str, child: Any) -> None:
+        _parent, _name, children = self._links.setdefault(
+            (id(parent), name), (parent, name, {})
+        )
+        children[id(child)] = child
+
+    def watch(self, client: Any, patched: list[tuple[Any, str]]) -> None:
+        """Have *client*, and each transaction opened in it, write what was put off first.
+
+        A transaction a hook opens is written to only once what was put off
+        is, so rolling it back cannot take the write's rows with it.
+        """
+        for name in _EXECUTES:
+            original = getattr(client, name, None)
+            if original is not None:
+                setattr(client, name, self._first(original))
+                patched.append((client, name))
+        opened = client._in_transaction
+
+        def nested() -> Any:
+            context = opened()
+            inner = getattr(context, "client", None)
+            if inner is not None:
+                self.watch(inner, patched)
+            return _AfterFlushing(context, self)
+
+        client._in_transaction = nested
+        patched.append((client, "_in_transaction"))
+
+    def _first(self, execute: Callable[..., Any]) -> Callable[..., Any]:
+        async def run(sql: Any, *args: Any, **kwargs: Any) -> Any:
+            if (
+                not self._flushing
+                and (self._saves or self._links)
+                and not inserts_only(sql)
+            ):
+                await self.flush()
+            return await execute(sql, *args, **kwargs)
+
+        return run
+
+    async def flush(self) -> None:
+        if self._failed is not None:
+            # Raised again: a hook of yours may have caught it.
+            raise self._failed
+        if self._flushing or not (self._saves or self._links):
+            return
+        saves, self._saves, self._saved = self._saves, {}, {}
+        links, self._links = self._links, {}
+        self._flushing = True
+        try:
+            await _link_together(list(links.values()))
+            await _save_together(list(saves.values()))
+        except BaseException as exc:
+            self._failed = exc
+            raise
+        finally:
+            self._flushing = False
+
+
+class _AfterFlushing:
+    """*context*, a transaction a hook opens, begun once what was put off is written."""
+
+    def __init__(self, context: Any, deferred: _DeferredWrites) -> None:
+        self._context = context
+        self._deferred = deferred
+
+    async def __aenter__(self) -> Any:
+        await self._deferred.flush()
+        return await self._context.__aenter__()
+
+    async def __aexit__(self, *exc: Any) -> Any:
+        return await self._context.__aexit__(*exc)
+
+
+async def _link_together(links: list[tuple[Any, str, dict[int, Any]]]) -> None:
+    """Add each parent's *links*, as ``add()`` adds them: those of one relation together.
+
+    One read of the links already there, and one insert of the rest, for
+    all the parents of a relation, not two for each.
+    """
+    from pypika_tortoise.queries import Table
+
+    together: dict[tuple[type, str], list[tuple[Any, list[Any]]]] = {}
+    for parent, name, children in links:
+        together.setdefault((type(parent), name), []).append(
+            (getattr(parent, name), list(children.values()))
+        )
+    for managers in together.values():
+        if len(managers) == 1:
+            manager, children = managers[0]
+            await manager.add(*children)
+            continue
+        first = managers[0][0]
+        field, related = first.field, first.remote_model
+        db = related._meta.db
+        key_of = type(first.instance)._meta.pk.to_db_value
+        related_key_of = related._meta.pk.to_db_value
+        wanted = list(
+            dict.fromkeys(
+                (
+                    key_of(manager.instance.pk, manager.instance),
+                    related_key_of(child.pk, child),
+                )
+                for manager, children in managers
+                for child in children
+            )
+        )
+        table = Table(field.through, schema=field.through_schema)
+        backward, forward = field.backward_key, field.forward_key
+        for pairs in _chunks(wanted, _BULK_PARAMETERS // 2):
+            query = (
+                db.query_class.from_(table)
+                .where(table[backward].isin(list(dict.fromkeys(p[0] for p in pairs))))
+                .where(table[forward].isin(list(dict.fromkeys(p[1] for p in pairs))))
+                .select(backward, forward)
+            )
+            _, rows = await db.execute_query(*query.get_parameterized_sql())
+            there = {
+                (key_of(row[backward], None), related_key_of(row[forward], None))
+                for row in rows
+            }
+            missing = [pair for pair in pairs if pair not in there]
+            if missing:
+                insert = db.query_class.into(table).columns(
+                    table[forward], table[backward]
+                )
+                for parent_key, child_key in missing:
+                    insert = insert.insert(child_key, parent_key)
+                await db.execute_query(*insert.get_parameterized_sql())
+
+
+#: The most values one statement of a bulk write binds, well under what
+#: SQLite, PostgreSQL and MySQL take.
+_BULK_PARAMETERS = 30000
+
+
+def _bulk_columns(model: type, fields: frozenset[str]) -> bool:
+    """Whether ``bulk_update`` writes each of *fields* to the column of that name.
+
+    It names each column by its field, so not a field kept in a column of
+    another name.
+    """
+    fields_map = model._meta.fields_map  # type: ignore[attr-defined]
+    return all(fields_map[name].source_field in (None, name) for name in fields)
+
+
+async def _save_together(saves: list[tuple[Any, bool, set[str]]]) -> None:
+    """Save each row as ``save_changes`` would, or only its fields: one ``UPDATE`` for those alike.
+
+    Rows of one model on one connection writing the same fields are updated
+    together, and refused, as ``_update_row`` refuses one, if any row's key
+    is gone. A row alike no other is saved by ``_update_row`` itself.
+    """
+    from tortoise import connections
+    from tortoise.exceptions import IntegrityError
+
+    groups: dict[tuple[type, str, frozenset[str]], list[tuple[Any, bool]]] = {}
+    for row, full, extra in saves:
+        fields = frozenset((_fields_to_save(row) if full else set()) | extra)
+        model = type(row)
+        groups.setdefault((model, _write_connection(model), fields), []).append(
+            (row, full)
+        )
+    for (model, name, fields), alike in groups.items():
+        if fields and len(alike) > 1 and _bulk_columns(model, fields):
+            db = connections.get(name)
+            rows = [row for row, _full in alike]
+            # Each field binds a value and the key of every row, then the key again.
+            size = _BULK_PARAMETERS // (3 * len(fields))
+            await model.bulk_update(  # type: ignore[attr-defined]
+                rows, sorted(fields), batch_size=size, using_db=db
+            )
+            for keys in _chunks(list({row.pk for row in rows}), _BULK_PARAMETERS):
+                found = await model.filter(pk__in=keys).using_db(db).count()  # type: ignore[attr-defined]
+                if found != len(keys):
+                    raise IntegrityError(
+                        f"No {model.__name__} row has the key it was read with"
+                    )
+        else:
+            for row, _full in alike:
+                if fields:
+                    await _update_row(row, set(fields))
+        for row, full in alike:
+            if full:
+                renew_record(row, _columns)
+
+
 async def save_changes(instance: Any) -> None:
     """Save *instance* as ``AbstractRepo._save`` describes.
 
@@ -1464,6 +1799,16 @@ async def save_changes(instance: Any) -> None:
     if record is None:
         await instance.save()
         return
+    fields = _fields_to_save(instance)
+    if fields:
+        await _update_row(instance, fields)
+    renew_record(instance, _columns)
+
+
+def _fields_to_save(instance: Any) -> set[str]:
+    """The fields ``save_changes`` writes of *instance*, a row a write read."""
+    record = read_record(instance)
+    assert record is not None
     meta = instance._meta
     relations = meta.fk_fields | meta.o2o_fields
     names = {
@@ -1473,9 +1818,7 @@ async def save_changes(instance: Any) -> None:
     fields = record.changed(_columns(instance))
     fields.update(name for name in _written_fields(type(instance)) if name in names)
     fields.update(_stamped(type(instance)))
-    if fields:
-        await _update_row(instance, fields)
-    renew_record(instance, _columns)
+    return fields
 
 
 async def _update_row(row: Any, fields: set[str]) -> None:
@@ -1501,8 +1844,10 @@ class _TortoiseUpsertOps:
     A call that needs I/O returns an awaitable for the async driver to await.
     """
 
-    def __init__(self, info: Any) -> None:
+    def __init__(self, info: Any, *, defer: bool = False) -> None:
         self._info = info
+        #: ``batch_writes``: the writes put off until a statement runs.
+        self._deferred = _DeferredWrites() if defer else None
 
     # -- Repo-backed reads and writes ----------------------------------------
 
@@ -1516,6 +1861,21 @@ class _TortoiseUpsertOps:
     async def get(self, repo: Any, model: type, pk: Any) -> Any:
         return _read_for_write(await repo._get_async(model, pk, self._info))
 
+    async def find_many(
+        self, repo: Any, model: type, lookups: list[dict[str, Any]]
+    ) -> list[list[Any] | None]:
+        found = await repo.find_many_for_upsert_async(
+            model, [_aware_values(model, lookup) for lookup in lookups], self._info
+        )
+        return [
+            rows if rows is None else [_read_for_write(row) for row in rows]
+            for rows in found
+        ]
+
+    async def get_many(self, repo: Any, model: type, pks: list[Any]) -> list[Any]:
+        rows = await repo._get_many_async(model, pks, self._info)
+        return [_read_for_write(row) for row in rows]
+
     def create(self, repo: Any, model: type, data: dict[str, Any]) -> Any:
         return repo._create_async(model, _aware_values(model, data), self._info)
 
@@ -1523,7 +1883,48 @@ class _TortoiseUpsertOps:
         """Save *instance*, on which the write set the attributes *names*."""
         write_record(instance, _columns).names.update(names)
         _aware_row(instance)
+        deferred = self._deferred
+        if (
+            deferred is not None
+            and not _overrides(repo, "_save")
+            and not _overrides(repo, "_save_async")
+            and _bulk_writable(type(instance))
+            and not _unique_fields(type(instance)) & _fields_to_save(instance)
+        ):
+            return deferred.save(instance, None)
         return repo._save_async(instance, self._info)
+
+    # -- batch_writes --------------------------------------------------------
+
+    def is_pending(self, value: Any) -> bool:
+        """Never: Tortoise inserts each row as it is created."""
+        return False
+
+    async def flush(self) -> None:
+        """Write what ``batch_writes`` put off."""
+        if self._deferred is not None:
+            await self._deferred.flush()
+
+    @asynccontextmanager
+    async def deferring(self, client: Any) -> Any:
+        """Write what was put off before any statement runs on *client*, and at the end.
+
+        *client* is the write's transaction; a transaction a hook opens in it
+        is one too. So every read, the write's own and its hooks', sees what
+        was put off, as on a session that autoflushes.
+        """
+        deferred = self._deferred
+        if deferred is None:
+            yield
+            return
+        patched: list[tuple[Any, str]] = []
+        deferred.watch(client, patched)
+        try:
+            yield
+            await deferred.flush()
+        finally:
+            for target, name in patched:
+                target.__dict__.pop(name, None)
 
     def delete(self, repo: Any, instance: Any) -> Any:
         return repo._delete_async(instance, self._info)
@@ -1574,11 +1975,21 @@ class _TortoiseUpsertOps:
         return None
 
     def link(self, parent: Any, spec: Any, child: Any) -> Any:
+        deferred = self._deferred
         if spec.relation_mode == "reverse_fk":
             if self._is_child(parent, spec, child):
                 return None
             setattr(child, spec.remote_attr, parent)
+            fields = self._key_fields(spec, child)
+            if (
+                deferred is not None
+                and _bulk_writable(type(child))
+                and not _unique_fields(type(child)) & fields
+            ):
+                return deferred.save(child, fields)
             return self._save_key(spec, child)
+        if deferred is not None:
+            return deferred.link(parent, spec.name, child)
         return getattr(parent, spec.name).add(child)
 
     def unlink(self, parent: Any, spec: Any, child: Any) -> Any:
@@ -1619,8 +2030,11 @@ class _TortoiseUpsertOps:
 
     def _save_key(self, spec: Any, child: Any) -> Any:
         """Save the key *child* points back along *spec* with, and its stamped fields."""
-        key = self._foreign_key(spec).source_field
-        return _update_row(child, {key, *_stamped(type(child))})
+        return _update_row(child, self._key_fields(spec, child))
+
+    def _key_fields(self, spec: Any, child: Any) -> set[str]:
+        """The fields saving *child*'s key along *spec* writes."""
+        return {self._foreign_key(spec).source_field, *_stamped(type(child))}
 
     def is_member(self, parent: Any, spec: Any, child: Any) -> Any:
         if spec.relation_mode == "reverse_fk":

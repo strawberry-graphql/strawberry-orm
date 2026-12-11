@@ -16,6 +16,7 @@ This file says which call to use. [Behavior](docs/behavior.md) is the detail beh
 | Expose a model | `@orm.type`, `auto` | [Defining types](#defining-types) |
 | Hide rows on every read | `scope_rows` | [scope_rows](#scope_rows--one-model-one-type) |
 | Hide rows on every write | `AbstractRepo.scope_query` | [Writes](#writes-do-not-apply-scope_rows) |
+| One scope for reads and writes | `@orm.type(PostRepo)` | [One scope](#one-scope-for-reads-and-writes-ormtypepostrepo) |
 | A field the optimizer can see | `orm.field.eager` | [Fields](#the-two-kinds-of-field) |
 | A field that needs the parent row | `orm.field.lazy` | [Fields](#the-two-kinds-of-field) |
 | A value derived from the row | `@orm.field.computed` | [Fields](#the-two-kinds-of-field) |
@@ -31,7 +32,7 @@ This file says which call to use. [Behavior](docs/behavior.md) is the detail beh
 
 These run. They also return rows, or accept writes, that the type was meant to hide.
 
-1. `scope_rows` narrows reads. `apply_upsert` and `apply_ref_list` find rows through the model's repo. A writable model needs an `AbstractRepo` whose `scope_query` narrows the query the way `scope_rows` does. Without one, a client can update, link, or re-point any row by its id, and an upsert's `where` reports whether a hidden row holds those values. [Writes do not apply `scope_rows`](#writes-do-not-apply-scope_rows).
+1. `scope_rows` narrows reads. `apply_upsert` and `apply_ref_list` find rows through the model's repo. A writable model needs an `AbstractRepo` whose `scope_query` narrows the query the way `scope_rows` does. Without one, a client can update, link, or re-point any row by its id, and an upsert's `where` reports whether a hidden row holds those values. Build the type from the repo, `@orm.type(PostRepo)`, and one `scope_query` serves both. [Writes do not apply `scope_rows`](#writes-do-not-apply-scope_rows).
 2. A parent's `scope_rows` chooses which parents come back. It does not filter the children, even when it joins the child table. Scope every type a client can reach. [Parent scoping](#parent-scoping-does-not-flow-to-children).
 3. A resolver that returns a `list`, `.first()`, or `.all()` has already run the query, so `scope_rows` is never applied to it. Return the query. Relations under rows you returned are still scoped when they load.
 4. `on=` is required when the GraphQL name differs from the relation. `published_posts` is not taken to mean `posts`.
@@ -164,6 +165,33 @@ It is called positionally. Name the parameter for what arrives: `queryset` on Dj
 A scope narrows with conditions. A limit, offset, or fetch (`.limit(2)`, `qs[:2]`, `.offset(1)`) is refused, because the same scope runs inside counts, groups, and filters. `.limit(0)`, `[:0]`, and `.none()` hide every row. Read the caller from `info.context`; a tenant id written into the method is the same tenant for every request.
 
 A row of a subclass is a row of the model too, and the model's `scope_rows` applies. Where a subclass type adds its own, both apply, except a subclass that keeps its rows in a table of its own. [Subclass scopes](docs/behavior.md#scope_rows--one-model-one-type).
+
+### One scope for reads and writes: `@orm.type(PostRepo)`
+
+Build the type from the model's repo, and the repo's `scope_query` is the type's `scope_rows` as well. The rows a client reads are then the rows a write can find, with no second method to keep in step.
+
+```python
+class PostRepo(AbstractRepo[Post]):
+    def scope_query(self, query, info):
+        return query.where(Post.tenant_id == info.context["tenant_id"])
+
+@orm.type(PostRepo)                     # the model comes from the repo
+class PostType:
+    id: auto
+    title: auto
+
+@orm.type(Post, repo=TenantRepo)        # a repo bound to no model
+class PostCard:
+    id: auto
+```
+
+The repo is registered for the model's writes, as `repos={Post: PostRepo}` would register it. Several types can be built from one repo. These are refused when the type is built:
+
+- `repos=` gives the model a different repo, or the ORM was created with `policy=`.
+- The class defines or inherits `scope_rows`, or another type over the model has a scope of its own.
+- `scope_query` is `async def`. Reads and writes both call it as a plain function, and it only adds conditions.
+
+A repo that keeps the default `scope_query` adds no scope, and the missing-scope warning names the repo. Read through a subclass's type, a row is held to the subclass repo's scope and the base's, as a write is. Read through the base's type, a subclass row that comes back as a base row is held to the base's scope alone, while a write through the base still asks the subclass's repo, so it changes no more than the read shows. [Subclass scopes](docs/behavior.md#writes-do-not-apply-scope_rows).
 
 ### Parent scoping does not flow to children
 
@@ -575,7 +603,7 @@ class Query:
 
 ## Mutations
 
-Write the mutation yourself. Have the library build the input and, for an upsert, apply it. A model a client can write needs a repo whose `scope_query` matches its `scope_rows`.
+Write the mutation yourself. Have the library build the input and, for an upsert, apply it. A model a client can write needs a repo whose `scope_query` matches its `scope_rows`; build its type from the repo and they are [one and the same](#one-scope-for-reads-and-writes-ormtypepostrepo).
 
 ```python
 from strawberry_orm import AbstractRepo
@@ -618,6 +646,8 @@ class Mutation:
 ### Writes do not apply `scope_rows`
 
 `scope_rows` narrows what a caller reads. `apply_upsert` and `apply_ref_list` look rows up through the model's repo, so a writable model needs an `AbstractRepo` whose `scope_query` narrows the query as its `scope_rows` does. Without one, a client can update, link, or re-point any row by its id, and a match on `where` reports whether a hidden row holds those values.
+
+The simplest way to keep them in step is to have one: build the model's type from its repo, `@orm.type(PostRepo)`, and `scope_query` scopes reads too. [One scope for reads and writes](#one-scope-for-reads-and-writes-ormtypepostrepo).
 
 `scope_query` narrows with conditions. A limit, offset, or fetch is refused, and `.limit(0)`, `[:0]`, and `.none()` hide every row.
 
@@ -752,6 +782,21 @@ The checks are not run again at save time, and nothing locks the row. Where that
 
 `on_before_create` and `on_before_update` run before `can_create` and `can_update`, so a hook can fill in what the check reads. They see the client's data before anything has approved it. Keep side effects such as mail for `on_after_*`, which run once the whole write has passed and the database has accepted it. A commit can still fail after them. [Order and async](docs/behavior.md#write-hooks-run-before-the-checks).
 
+#### Batched writes: `batch_writes`
+
+By default each item of a list looks its row up, and writes it, when it is reached. With `batch_writes=True`:
+
+- the rows a list's upserts match and the rows its items name by `id` are read before its first item is written: one statement for each model and set of `where` fields, through the same `scope_query`;
+- the write's updates, links and new rows are put off, and written together: one `UPDATE` for each table and set of columns, one insert for each link table, and, where the database hands back the keys of a multi-row insert, one for each table's new rows. They are written before the next statement that reads, the write's own or a hook's; before a new row's key is needed or the row is handed to a hook the repo overrides; and as the write ends.
+
+Items are still processed one at a time, in order, with the same checks and hooks in the same order. Each row is written as it would have been alone, and a write still lands whole or not at all. On SQLite, a post upsert carrying 200 comment updates and 200 tag upserts, 100 of them new, ran 901 statements per row and 6 batched on Django; SQLAlchemy and Tortoise, inserting each new tag on its own there, ran about 105. Updating 200 comments by key through `apply_ref_list` ran 400 per row and 2 batched.
+
+A write that can change what a later item finds makes that item look its row up again: an update to a field it looks up by, a created row holding its values, a row moved into the list, and any delete. A row a hook writes itself is not seen by the lookups already read, so leave it off where an `on_before_*` or `can_*` hook writes rows a later item looks up.
+
+Some rows are still written as each is reached: on Django and Tortoise, those of a model that saves itself its own way (`save()` overridden, save receivers or listeners, a Django multi-table row); those a repo's own `_save` or `_create` writes, and an update to a column a unique constraint covers, so a value one item frees is free for the next. Tortoise inserts each new row as it is created, and so does SQLAlchemy on SQLite. A write refused for two reasons may report the one found later.
+
+To read the rows your own way, override `find_many_for_upsert(model, lookups, info)` or `_get_many(model, pks, info)`; `scoped(model, info)` is the model's query under `scope_query`, to start from. A repo overriding only `find_for_upsert` or `_get` keeps its per-row lookups. [What is batched, when it is written, and the overrides](docs/behavior.md#batched-writes-batch_writes).
+
 ### A resolver that writes the row itself
 
 `orm.input` builds the input. The write, and its scoping, are yours.
@@ -829,7 +874,7 @@ Schema design decides what a client can read and write. The library's defaults:
 | --- | --- | --- |
 | Authentication | — | Middleware, `info.context`, permission classes. |
 | Row access on reads | `scope_rows`, per type | Define it on every type a client can reach. A parent does not scope its children. |
-| Row access on writes | A repo's `scope_query` and `can_*` | A repo per writable model, mirroring `scope_rows`. |
+| Row access on writes | A repo's `scope_query` and `can_*` | A repo per writable model. Build its type from it (`@orm.type(PostRepo)`) so one scope serves reads and writes, or mirror `scope_rows`. |
 | Columns | Filters follow the type's fields. Write inputs follow `exclude=` | `exclude=` a column no input may write or match on. |
 | Query size | Page size, `order` and `groupBy` length, group count | `default_query_limit` for root lists, and a query budget (`MaxTokensLimiter`, `QueryDepthLimiter`). |
 | Custom resolvers | — | The same scoping you would write by hand. |
@@ -861,11 +906,12 @@ orm = StrawberryORM.for_sqlalchemy(
     max_order_entries=5,
     max_group_by_entries=3,
     max_groups=100,
+    max_write_items=500,
 )
 schema = orm.schema(query=Query, mutation=Mutation)
 ```
 
-`default_query_limit` caps each connection page, each generated root list, and each root list an `@orm.field.eager()` or `orm.field.lazy(filters=..., order=...)` resolver returns as a query. A nested relation list is not capped: it returns every visible row of that parent. Make it a connection, or bound it from the root. A resolver's own query on a field with no generated filter or order is not capped either.
+`max_write_items` caps the items one `apply_upsert` or `apply_ref_list` carries, counted before anything is written. `default_query_limit` caps each connection page, each generated root list, and each root list an `@orm.field.eager()` or `orm.field.lazy(filters=..., order=...)` resolver returns as a query. A nested relation list is not capped: it returns every visible row of that parent. Make it a connection, or bound it from the root. A resolver's own query on a field with no generated filter or order is not capped either.
 
 ## Contrib
 
@@ -904,6 +950,8 @@ Passed to `for_django()`, `for_sqlalchemy()`, and `for_tortoise()`. The full tab
 | `default_query_limit` | `None` | Caps connection pages and generated root lists. |
 | `lazy_resolution` | `"warn"` | `"off"`, `"warn"`, or `"error"` when a relation loads per parent. |
 | `enable_regex_filters` | `False` | `regex` and `iRegex`. Raises on Tortoise. |
+| `batch_writes` | `False` | Read the rows a write's list items look up together, and write its rows together. |
+| `max_write_items` | `None` | Caps the items one write carries. |
 
 `enable_optimizer` defaults to `True`. `batch_relations` defaults to `True`. `offload_sync_session` (SQLAlchemy, default `False`) moves the library's reads off the event loop under async execution.
 

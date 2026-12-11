@@ -59,6 +59,9 @@ EXCLUDED_FILES = {
     # Only SQLAlchemy reads a subclass row through its base as the subclass,
     # and Django refuses a multi-table parent link to a composite key.
     "test_whole_row_keys_subclasses.py",
+    # How each backend tells which rows batch_writes may write together; the
+    # shared behaviour is asserted by test_bulk_writes.py.
+    "test_bulk_write_internals.py",
 }
 
 EXCLUDED_METHODS = {

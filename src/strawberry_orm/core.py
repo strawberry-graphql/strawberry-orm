@@ -1500,6 +1500,12 @@ def _build_grouped_connection(
     return NewConnection
 
 
+def _is_repo(value: Any) -> bool:
+    from strawberry_orm.repo import AbstractRepo
+
+    return isinstance(value, type) and issubclass(value, AbstractRepo)
+
+
 def _warn_writes_nothing(name: str) -> None:
     warnings.warn(
         f"orm.{name}() is deprecated: it builds a field with no resolver, which "
@@ -1546,7 +1552,9 @@ class StrawberryORM:
             )
         self._payload_policy = kwargs.pop("payload", None)
         self._backend: Backend = _create_backend(backend, **kwargs)
-        self._backend._repos = repos or {}  # type: ignore[attr-defined]
+        # A copy: a type built from a repo registers it, and that must not
+        # reach the dict the app passed, which another ORM may share.
+        self._backend._repos = dict(repos or {})  # type: ignore[attr-defined]
 
         if policy is not None:
             from strawberry_orm.policy import _policy_to_repos
@@ -1594,7 +1602,17 @@ class StrawberryORM:
     # -- Type generation -----------------------------------------------------
 
     def type(self, model: type, **kwargs: Any) -> Any:
-        return self._backend.type(model, **kwargs)
+        """Build a Strawberry type over *model*.
+
+        *model* may be an ``AbstractRepo`` subclass bound to its model, or a
+        model with ``repo=``: the repo's ``scope_query`` is then the type's
+        ``scope_rows`` as well, so reads and writes share one scope. See
+        ``BaseBackend.type_from_repo``.
+        """
+        repo = kwargs.pop("repo", None)
+        if repo is None and not _is_repo(model):
+            return self._backend.type(model, **kwargs)
+        return self._backend.type_from_repo(model, repo, **kwargs)
 
     def input(self, model: type, **kwargs: Any) -> Any:
         return self._backend.input(model, **kwargs)

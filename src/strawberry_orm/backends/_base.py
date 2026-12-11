@@ -734,6 +734,12 @@ def _shows_rows(type_: Any) -> bool:
     )
 
 
+def _is_repo_class(value: Any) -> bool:
+    from strawberry_orm.repo import AbstractRepo
+
+    return isinstance(value, type) and issubclass(value, AbstractRepo)
+
+
 def _same_rows(first: type, second: type) -> bool:
     """Whether a type over one model can show rows of the other."""
     return issubclass(first, second) or issubclass(second, first)
@@ -1289,6 +1295,22 @@ def renew_record(row: Any, columns: Callable[[Any], dict[str, Any]]) -> None:
     row.__dict__[_WRITE_RECORD] = WriteRecord(columns(row))
 
 
+def inserts_only(sql: Any) -> bool:
+    """Whether *sql* only inserts new rows, reading and changing none there are.
+
+    ``batch_writes`` lets what it put off wait past such a statement: links,
+    new rows, and updates to columns no unique constraint covers, none of
+    which it could find in its way. An insert that selects, or updates or
+    replaces a row it conflicts with, does not count.
+    """
+    if not isinstance(sql, str):
+        return False
+    text = sql.upper()
+    return text.lstrip().startswith("INSERT") and not any(
+        word in text for word in ("SELECT", "UPDATE", "REPLACE")
+    )
+
+
 @dataclass
 class RelationConnectionSpec:
     """What a connection field needs in order to be read one window at a time."""
@@ -1396,6 +1418,8 @@ class BaseBackend:
         self._store = OptimizerStore()
         self._relation_connections: dict[tuple[str, str], Any] = {}
         self._repos: dict[type, type] = {}
+        #: ``scope_rows`` per repo and model, for types built from a repo.
+        self._repo_scopes: dict[tuple[type, type], Callable[..., Any]] = {}
         self._filter_overrides: dict[type, type] = kwargs.get("filter_overrides") or {}
         self._type_registry: dict[str, type] = {}
         self._graphql_type_registry: dict[type, type] = {}
@@ -1451,6 +1475,19 @@ class BaseBackend:
         self._enable_optimizer: bool = kwargs.get("enable_optimizer", True)
         self._strict_hints: bool = kwargs.get("strict_hints", True)
         self._batch_relations: bool = kwargs.get("batch_relations", True)
+        #: Read the rows a list of nested write items looks up together.
+        self._batch_writes: bool = kwargs.get("batch_writes", False)
+        max_write_items = kwargs.get("max_write_items")
+        if max_write_items is not None and (
+            isinstance(max_write_items, bool)
+            or not isinstance(max_write_items, int)
+            or max_write_items < 1
+        ):
+            raise ValueError(
+                f"max_write_items must be a positive int or None; got "
+                f"{max_write_items!r}"
+            )
+        self._max_write_items: int | None = max_write_items
         self._to_query: Callable[[Any, Any], Any] | None = kwargs.get("to_query")
         self._type_excludes: dict[type, set[str]] = {}
         #: Per model, each generated input's name, the columns and relations
@@ -1509,6 +1546,141 @@ class BaseBackend:
         if repo.model is None:
             repo.model = model
         return repo
+
+    # -- Types built from a repo -----------------------------------------------
+
+    def type_from_repo(self, model: Any, repo: Any, **kwargs: Any) -> Any:
+        """``orm.type()`` for a type whose rows a repo scopes, reads and writes alike.
+
+        *model* is a model, with the repo in *repo*, or the repo itself, bound
+        to its model by its generic parameter. The type's ``scope_rows`` is
+        the repo's ``scope_query``, so the rows a caller can read are the rows
+        a write can find; the repo is registered for the model's writes when
+        ``repos=`` names none for it.
+        """
+        from strawberry_orm.repo import AbstractRepo
+
+        if _is_repo_class(model):
+            if repo is not None:
+                raise TypeError(
+                    f"orm.type() was given two repos, {model.__name__} and "
+                    f"{getattr(repo, '__name__', repo)!r}; pass one, either "
+                    f"first or as repo=."
+                )
+            repo, model = model, model.model
+            if model is None:
+                raise TypeError(
+                    f"{repo.__name__} is bound to no model, so orm.type() cannot "
+                    f"tell which model the type is over. Name it: "
+                    f"orm.type(Model, repo={repo.__name__})."
+                )
+        elif not _is_repo_class(repo):
+            raise TypeError(
+                f"repo= takes an AbstractRepo subclass, not {repo!r}; "
+                f"{AbstractRepo.__name__} is in strawberry_orm."
+            )
+        elif repo.model is not None and repo.model is not model:
+            raise TypeError(
+                f"{repo.__name__} is bound to {repo.model.__name__}, so it "
+                f"cannot scope a type over {getattr(model, '__name__', model)}. "
+                f"Build the type over {repo.model.__name__}, or give "
+                f"{getattr(model, '__name__', model)} a repo of its own."
+            )
+        self._refuse_repo_registration(model, repo)
+        decorate = self.type(model, **kwargs)
+        scope = self.repo_scope(repo, model)
+
+        def decorator(cls: type) -> Any:
+            type_name = kwargs.get("name") or cls.__name__
+            self._refuse_scope_beside_repo(cls, repo, scope, type_name)
+            self._refuse_repo_registration(model, repo)
+            if scope is not None:
+                cls.scope_rows = classmethod(scope)  # type: ignore[attr-defined]
+            cls.__orm_repo__ = repo  # type: ignore[attr-defined]
+            built = decorate(cls)
+            if dict.get(self._repos, model) is None:
+                self._repos[model] = repo
+            return built
+
+        return decorator
+
+    def repo_scope(self, repo: type, model: type) -> Callable[..., Any] | None:
+        """The ``scope_rows`` that applies *repo*'s ``scope_query`` to *model*'s rows.
+
+        ``None`` for a repo that keeps the default, which allows every row: a
+        type built from it is no more scoped than one without ``scope_rows``.
+        One function per repo and model, as types are told apart from each
+        other by their scope, and a relation cache by the scope it was loaded
+        under, both by identity.
+        """
+        from strawberry_orm.repo import AbstractRepo
+
+        if repo.scope_query is AbstractRepo.scope_query:
+            return None
+        found = self._repo_scopes.get((repo, model))
+        if found is not None:
+            return found
+        backend = self
+
+        def scope_rows(cls: type, query: Any, info: Any) -> Any:
+            instance = repo(backend)
+            if instance.model is None:
+                instance.model = model
+            return instance.scope_query(query, info)
+
+        scope_rows.__qualname__ = f"{repo.__qualname__}.scope_query"
+        scope_rows._orm_repo = repo  # type: ignore[attr-defined]
+        self._repo_scopes[(repo, model)] = scope_rows
+        return scope_rows
+
+    def _refuse_repo_registration(self, model: type, repo: type) -> None:
+        """Refuse building a type from *repo* where it would not hold the writes."""
+        from strawberry_orm.policy import _PolicyRepoDict
+
+        if inspect.iscoroutinefunction(repo.scope_query) or (
+            inspect.isasyncgenfunction(repo.scope_query)
+        ):
+            raise TypeError(
+                f"{repo.__name__}.scope_query is async, so it cannot scope a "
+                f"type: reads and writes both call it as a plain function and "
+                f"would take the coroutine for the query. Make it a plain def; "
+                f"it only adds conditions to a query, which runs later."
+            )
+        if isinstance(self._repos, _PolicyRepoDict):
+            raise ValueError(
+                f"A type is built from {repo.__name__}, but the ORM was "
+                f"created with policy=, whose repo answers every model's "
+                f"writes. {model.__name__}'s writes would not go through "
+                f"{repo.__name__}. Move the policy's checks into AbstractRepo "
+                f"subclasses and pass repos= instead."
+            )
+        registered = dict.get(self._repos, model)
+        if registered is not None and registered is not repo:
+            raise ValueError(
+                f"A type over {model.__name__} is built from {repo.__name__}, "
+                f"but repos= gives {model.__name__} {registered.__name__}, so "
+                f"its rows would be read under one scope and written under "
+                f"another. Build the type from {registered.__name__}, or "
+                f"register {repo.__name__} in repos=."
+            )
+
+    def _refuse_scope_beside_repo(
+        self, cls: type, repo: type, scope: Any, type_name: str
+    ) -> None:
+        """Refuse a class whose own row scope would sit beside its repo's."""
+        for hook in (_ROW_SCOPE_HOOK, _LEGACY_ROW_SCOPE_HOOK):
+            own = getattr(cls, hook, None)
+            if own is None or (
+                scope is not None and getattr(own, "__func__", own) is scope
+            ):
+                continue
+            raise ValueError(
+                f"{type_name} is built from {repo.__name__}, whose scope_query "
+                f"scopes its rows, and also has {hook}. Two scopes cannot both "
+                f"be the type's: move the conditions in {hook} into "
+                f"{repo.__name__}.scope_query, which applies to reads and "
+                f"writes alike."
+            )
 
     def type_name_of(self, model: type) -> str | None:
         """The name clients know *model*'s rows by, that of its one GraphQL type.
@@ -1613,6 +1785,73 @@ class BaseBackend:
         raise NotImplementedError(
             f"{type(self).__name__} does not implement the upsert operation"
         )
+
+    def _write_rows(self, model: type) -> Any:
+        """Every *model* row, as the query a write's lookup narrows."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement the upsert operation"
+        )
+
+    def _find_many_for_upsert(
+        self, repo: Any, model: type, lookups: list[dict[str, Any]], info: Any
+    ) -> Any:
+        """The rows each of *lookups* matches (see ``AbstractRepo.find_many_for_upsert``)."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement the upsert operation"
+        )
+
+    async def _find_many_for_upsert_async(
+        self, repo: Any, model: type, lookups: list[dict[str, Any]], info: Any
+    ) -> Any:
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement the upsert operation"
+        )
+
+    def _get_many(self, repo: Any, model: type, pks: list[Any], info: Any) -> Any:
+        """The rows *pks* name through *repo* (see ``AbstractRepo._get_many``)."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement the upsert operation"
+        )
+
+    async def _get_many_async(
+        self, repo: Any, model: type, pks: list[Any], info: Any
+    ) -> Any:
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement the upsert operation"
+        )
+
+    @staticmethod
+    def _batch_limit(lookups: list[Any]) -> int:
+        """How many rows a batched lookup reads: enough to tell each lookup's.
+
+        One lookup's row each, and a second for any that is ambiguous. A
+        statement reading this many may have stopped short, and is not used.
+        """
+        return 2 * len(lookups) + 1
+
+    def _rows_by_key(
+        self,
+        repo: Any,
+        model: type,
+        pks: list[Any],
+        rows: list[Any],
+        pk_of: Callable[[Any], Any],
+    ) -> tuple[list[Any], list[int]]:
+        """*rows*, read for *pks*, handed back by key; and those it cannot tell.
+
+        Those are left ``None`` and listed, for the caller to read one by one.
+        """
+        from strawberry_orm.upserts import match_lookups
+
+        found = match_lookups(
+            [{"id": pk} for pk in pks],
+            rows,
+            lambda row, _name: pk_of(row),
+            limit=self._batch_limit(pks),
+        )
+        rows_by_pk = [matched[0] if matched else None for matched in found]
+        unknown = [index for index, matched in enumerate(found) if matched is None]
+        return rows_by_pk, unknown
 
     def _upsert_ops(self, info: Any) -> Any:
         """The calls :class:`~strawberry_orm.upserts.UpsertWriter` makes."""
@@ -4527,6 +4766,17 @@ class BaseBackend:
         if not self._warn_missing_scope:
             return
         if model in self._type_querysets:
+            return
+        repo = vars(cls).get("__orm_repo__")
+        if repo is not None:
+            warnings.warn(
+                f"GraphQL type '{type_name}' (model {model.__name__}) is built "
+                f"from {repo.__name__}, which keeps the default scope_query, so "
+                f"no row-level scoping is applied when this model's rows load "
+                f"or a write looks them up. Override scope_query on "
+                f"{repo.__name__} or set warn_missing_scope=False on the ORM.",
+                stacklevel=5,
+            )
             return
         warnings.warn(
             f"GraphQL type '{type_name}' (model {model.__name__}) has no "

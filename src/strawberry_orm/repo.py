@@ -119,6 +119,53 @@ class AbstractRepo(Generic[M]):
             return await found if inspect.isawaitable(found) else found
         return await self._backend._find_for_upsert_async(self, model, query, info)
 
+    def find_many_for_upsert(
+        self, model: type, lookups: list[dict[str, Any]], info: Any
+    ) -> list[list[Any] | None]:
+        """The rows each of *lookups* matches, for the upserts of one list.
+
+        Called with ``batch_writes=True`` for the upserts of a list that look
+        their rows up on the same fields, each lookup a query as
+        :meth:`find_for_upsert` takes it. Return one entry per lookup, in
+        order: the rows it matches (two are enough for the write to refuse it
+        as ambiguous), or ``None`` to have it made on its own, through
+        :meth:`find_for_upsert`, when its item is reached. The rows returned
+        are read again through :meth:`scope_query`, in one statement, before
+        any is written.
+
+        The default asks :meth:`find_for_upsert` for each lookup when that is
+        overridden, and otherwise reads them all under :meth:`scope_query` in
+        one statement.
+        """
+        if _overrides(self, "find_for_upsert"):
+            return [
+                _as_matches(self.find_for_upsert(model, lookup, info))
+                for lookup in lookups
+            ]
+        return self._backend._find_many_for_upsert(self, model, lookups, info)
+
+    async def find_many_for_upsert_async(
+        self, model: type, lookups: list[dict[str, Any]], info: Any
+    ) -> list[list[Any] | None]:
+        """Async variant of :meth:`find_many_for_upsert`.
+
+        An override of :meth:`find_many_for_upsert` alone is used here too.
+        """
+        if _overrides(self, "find_many_for_upsert"):
+            return await self._sync_override(
+                "find_many_for_upsert", info, model, lookups, info
+            )
+        if _overrides(self, "find_for_upsert") or _overrides(
+            self, "find_for_upsert_async"
+        ):
+            return [
+                _as_matches(await self.find_for_upsert_async(model, lookup, info))
+                for lookup in lookups
+            ]
+        return await self._backend._find_many_for_upsert_async(
+            self, model, lookups, info
+        )
+
     def on_match(self, instance: Any, info: Any) -> Any:
         """Called once for every row an upsert matches, after authorization.
 
@@ -136,6 +183,16 @@ class AbstractRepo(Generic[M]):
         as a lookup takes its own.
         """
         return query
+
+    def scoped(self, model: type, info: Any) -> Any:
+        """Every *model* row, narrowed by :meth:`scope_query` for this caller.
+
+        A query of the backend's own (a ``QuerySet``, or a ``Select``) to build
+        a lookup of your own on, such as in :meth:`find_many_for_upsert`.
+        """
+        return self._backend.call_repo_scope(
+            self, self._backend._write_rows(model), info
+        )
 
     # -- Lifecycle hooks (no-op by default) ----------------------------------
     #
@@ -296,6 +353,28 @@ class AbstractRepo(Generic[M]):
 
         return self._get(model, pk, info)
 
+    def _get_many(self, model: type, pks: list[Any], info: Any) -> list[Any | None]:
+        """Load the instances *pks* name, in order, each ``None`` if not seen.
+
+        Called with ``batch_writes=True`` for the items of one list that name
+        their rows by key. Like :meth:`_get`, it reads them through
+        :meth:`scope_query`. The default calls :meth:`_get` for each key when
+        that is overridden, and otherwise reads them all in one statement.
+        """
+        if _overrides(self, "_get"):
+            return [self._get(model, pk, info) for pk in pks]
+        return self._backend._get_many(self, model, pks, info)
+
+    async def _get_many_async(
+        self, model: type, pks: list[Any], info: Any
+    ) -> list[Any | None]:
+        """Async variant of :meth:`_get_many`."""
+        if _overrides(self, "_get_many"):
+            return await self._sync_override("_get_many", info, model, pks, info)
+        if _overrides(self, "_get") or _overrides(self, "_get_async"):
+            return [await self._get_async(model, pk, info) for pk in pks]
+        return await self._backend._get_many_async(self, model, pks, info)
+
     def _save(self, instance: Any, info: Any) -> None:
         """Flush / save an already-tracked instance.
 
@@ -394,6 +473,10 @@ class AbstractRepo(Generic[M]):
 
 def _overrides(repo: AbstractRepo, name: str) -> bool:
     return getattr(type(repo), name) is not getattr(AbstractRepo, name)
+
+
+def _as_matches(found: Any) -> list[Any]:
+    return [] if found is None else [found]
 
 
 def _sa_sync_session(backend: Any, info: Any) -> Any:
