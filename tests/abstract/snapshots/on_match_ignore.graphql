@@ -2,7 +2,7 @@ directive @oneOf on INPUT_OBJECT
 
 input IgnorePostCreate {
   title: String
-  body: String
+  body: String!
 }
 
 input IgnorePostUpsert {
@@ -22,7 +22,7 @@ input IgnorePostWhere {
 }
 
 input IgnoreUserCreate {
-  name: String
+  name: String!
   email: String
   posts: [IgnoreUserPostsItem!]
 }

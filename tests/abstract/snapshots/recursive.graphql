@@ -10,12 +10,12 @@ input LoopPostAuthorLink @oneOf {
 }
 
 input LoopPostCreate {
-  title: String
+  title: String!
   author: LoopPostAuthorLink
 }
 
 input LoopUserCreate {
-  name: String
+  name: String!
   email: String
   posts: [LoopUserPostsItem!]
 }

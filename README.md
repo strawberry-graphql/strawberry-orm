@@ -223,7 +223,19 @@ CreateUserInput = orm.input(User, include=["name", "email"])
 UpdateUserInput = orm.partial(User, include=["name", "email"])
 ```
 
-Both take `include`, `exclude`, `exclude_pk` (default `True`), and `name`. Fields default to `strawberry.UNSET`. They skip relations, every column that names a row (the primary key, and the keys and parent links a Django multi-table or SQLAlchemy joined-table child inherits), sensitive-looking names, and names starting with `_`, unless `include=` names them. `exclude_pk=False` brings the row keys back.
+`orm.input` is for creating a row: it requires every column the row cannot be written without. `orm.partial` is for changing one: every field may be left out, and is then `strawberry.UNSET`.
+
+A column is required when it is not nullable and nothing fills it in. These fill a column in, so it stays optional in `orm.input`:
+
+| Backend | Optional though not nullable |
+| --- | --- |
+| Django | `default`, `db_default`, `blank=True`, `editable=False`, `auto_now`, `auto_now_add`, a `GeneratedField` |
+| SQLAlchemy | `default`, `server_default` (`FetchedValue()`, `Computed` and `Identity` included), an autoincrement key, `version_id_col`, a mapped dataclass's `default_factory` |
+| Tortoise | `default`, `db_default`, `auto_now`, `auto_now_add`, a generated key |
+
+A column your resolver, a repo hook, or an event listener fills in looks required to the library. Leave it out with `exclude=`, or declare the default on the model.
+
+Both take `include`, `exclude`, `exclude_pk` (default `True`), and `name`. They skip relations, every column that names a row (the primary key, and the keys and parent links a Django multi-table or SQLAlchemy joined-table child inherits), sensitive-looking names, and names starting with `_`, unless `include=` names them. `exclude_pk=False` brings the row keys back.
 
 They also leave out the foreign key a link sets, such as `author_id`, and both columns of a Django `GenericForeignKey`, unless `include=` names it. As a plain value that key is written without the related repo's `scope_query` or `can_link`. Name it only where the resolver checks the row, or use a [node input](#node-mutation-inputs), whose links go through the related repo.
 
@@ -689,6 +701,8 @@ project = {
 A `_meta` that names none of `create`, `update`, `upsert`, `unlink`, and `delete` offers `create` and `update` (`create` alone when `immutable`). One that names any of them offers only those. Relations you leave out are absent from the input. `unlink` and `delete` are opt-in.
 
 Columns the model's `@orm.type(..., exclude=[...])` hides are left out, and so are columns a type over a base model hides. Foreign key columns are written through their relation, so they are left out too, as are both columns of a Django `GenericForeignKey` and the columns that name a row. Naming one in `_meta.create`, `_meta.update`, or `_meta.upsert.where` raises `ValueError`. Sensitive-looking relations (`roles`, `groups`, `permissions`) are left out unless `project=` names them.
+
+A `create` requires the columns [`orm.input` does](#orminputmodel-and-ormpartialmodel); an `update` requires only `id`. Columns the projection's `upsert.where` can match on stay optional in `create`, because a row created on a miss takes them from `where`. A link is always optional, even over a foreign key that is not nullable: the same input also creates rows nested under a parent, which sets the key itself. Where a hook fills a column in, list the other columns in `_meta.create`.
 
 A delete also has to be allowed for every row that goes with it, through a declared `CASCADE`. A cascade that exists only in a migration is not seen. [delete-orphan, `onReplace`, and which rows are asked](docs/behavior.md#narrowing-the-input-with-project).
 

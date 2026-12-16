@@ -25,7 +25,10 @@ class AbstractTestSensitiveNames:
             filter=orm.filter(account),
             order=orm.order(account),
         )
-        assert shape(schema, "AccountInput") == {"name": "String", "pinned": "Boolean"}
+        assert shape(schema, "AccountInput") == {
+            "name": "String!",
+            "pinned": "Boolean",
+        }
         assert shape(schema, "AccountField") == {
             "id": "IntComparisonLookup",
             "name": "StringLookupNoRegex",
@@ -40,7 +43,7 @@ class AbstractTestSensitiveNames:
     def test_include_keeps_a_column_the_heuristic_drops(self, orm, models):
         schema = _schema(input=orm.input(models.Account, include=["name", "totp_seed"]))
         assert shape(schema, "AccountInput") == {
-            "name": "String",
+            "name": "String!",
             "totpSeed": "String",
         }
 

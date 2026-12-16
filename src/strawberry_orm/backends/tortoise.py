@@ -518,6 +518,16 @@ class TortoiseBackend(BaseBackend):
 
         return result
 
+    def _required_columns(self, model: type) -> set[str]:
+        return {
+            f"{name}_id" if _relation_kind(field) in _FORWARD_REL_TYPES else name
+            for name, field in model._meta.fields_map.items()  # type: ignore[attr-defined]
+            # ``required`` overlooks the time Tortoise stamps on a save.
+            if field.required
+            and not getattr(field, "auto_now", False)
+            and not getattr(field, "auto_now_add", False)
+        }
+
     def _get_pk_names(self, model: type) -> set[str]:
         meta = model._meta  # type: ignore[attr-defined]
         return {meta.pk_attr}

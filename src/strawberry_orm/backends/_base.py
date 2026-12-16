@@ -1911,6 +1911,15 @@ class BaseBackend:
         for every field on *model*.  Must be overridden by subclasses."""
         raise NotImplementedError
 
+    def _required_columns(self, model: type) -> set[str]:
+        """Columns of *model* a new row has to be given a value for.
+
+        Those that hold no ``NULL`` and that neither the model nor the database
+        fills in. A key column is named as :meth:`_introspect_model` names it,
+        ``author_id``.
+        """
+        return set()
+
     # -- Shared type generation ----------------------------------------------
 
     def _exclude_generated_sensitive_field(
@@ -1934,6 +1943,7 @@ class BaseBackend:
         exclude = kwargs.get("exclude")
         exclude_pk = kwargs.get("exclude_pk", True)
         name = kwargs.get("name")
+        required = set() if kwargs.get("partial") else self._required_columns(model)
 
         row_keys = self._row_keys(model) if exclude_pk else self._model_keys(model)
 
@@ -1953,6 +1963,9 @@ class BaseBackend:
             if is_relation:
                 continue
             if fname in link_keys and not (include and fname in include):
+                continue
+            if fname in required:
+                annotations[fname] = ftype
                 continue
             annotations[fname] = ftype | None
             defaults[fname] = strawberry.UNSET
@@ -2046,7 +2059,7 @@ class BaseBackend:
 
     def partial(self, model: type, **kwargs: Any) -> Any:
         kwargs.setdefault("name", f"{model.__name__}PartialInput")
-        return self.input(model, **kwargs)
+        return self.input(model, partial=True, **kwargs)
 
     def filter(self, model_or_type: type, **kwargs: Any) -> Any:
         model = model_or_type

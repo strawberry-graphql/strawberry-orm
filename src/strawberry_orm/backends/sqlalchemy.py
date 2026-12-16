@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import functools
 import sys
@@ -12,7 +13,7 @@ from decimal import Decimal
 from typing import Any
 
 import strawberry
-from sqlalchemy import String
+from sqlalchemy import Column, String
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm.state import InstanceState
@@ -549,6 +550,36 @@ class SQLAlchemyBackend(BaseBackend):
             if name in by_name
         ]
         return ordered + list(by_name.values())
+
+    def _required_columns(self, model: type) -> set[str]:
+        mapper = sa_inspect(model)
+        # A parent's relation sets its child's key, which only a ForeignKey
+        # would tell from a plain column of the child.
+        set_by_parents = {
+            remote
+            for related in mapper.registry.mappers
+            for rel in related.relationships
+            if rel.direction.name == "ONETOMANY" and not rel.viewonly
+            for _, remote in rel.local_remote_pairs
+            if not remote.foreign_keys
+        }
+        # The mapper counts its own versions, and a mapped dataclass calls a
+        # ``default_factory`` the column knows nothing of.
+        filled = set_by_parents | {mapper.version_id_col}
+        made = {
+            name
+            for name, field in getattr(model, "__dataclass_fields__", {}).items()
+            if field.default_factory is not dataclasses.MISSING
+        }
+        return {
+            prop.key
+            for prop in mapper.column_attrs
+            # A joined-table child's key is also its parent row's, which may
+            # number it.
+            if all(_sa_needs_value(column) for column in prop.columns)
+            and filled.isdisjoint(prop.columns)
+            and prop.key not in made
+        }
 
     def _get_pk_names(self, model: type) -> set[str]:
         return _get_sa_pk_names(model)
@@ -3305,6 +3336,19 @@ def _sa_python_type(column_type: Any) -> type:
             if found is not None:
                 return found
     return str
+
+
+def _sa_needs_value(column: Any) -> bool:
+    """Whether an INSERT that leaves *column* out is refused by the database."""
+    return (
+        # A column_property can be an expression, which no INSERT writes.
+        isinstance(column, Column)
+        and not column.nullable
+        and column.default is None
+        # Also set for a computed, an identity and a trigger-filled column.
+        and column.server_default is None
+        and getattr(column.table, "autoincrement_column", None) is not column
+    )
 
 
 def _get_sa_pk_names(model: type) -> set[str]:

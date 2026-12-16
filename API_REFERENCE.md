@@ -128,7 +128,7 @@ orm.input(model, *, name=None, include=None, exclude=None, exclude_pk=True)
 orm.partial(model, *, name=None, include=None, exclude=None, exclude_pk=True)
 ```
 
-Generate input types — `partial` makes every field optional for patch-style updates. See [`orm.input`](README.md#orminputmodel-and-ormpartialmodel).
+Generate input types. `input` requires each column that is not nullable and that neither the model nor the database fills in; `partial` makes every field optional for patch-style updates. See [`orm.input`](README.md#orminputmodel-and-ormpartialmodel).
 
 ```python
 orm.ref(model, *, create=None, update=None, unlink=False, delete=False) -> type

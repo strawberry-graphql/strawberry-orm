@@ -2,7 +2,7 @@ directive @oneOf on INPUT_OBJECT
 
 input AppendPostCreate {
   title: String
-  body: String
+  body: String!
 }
 
 input AppendPostUpsert {
@@ -22,7 +22,7 @@ input AppendPostWhere {
 }
 
 input AppendUserCreate {
-  name: String
+  name: String!
   email: String
   posts: [AppendUserPostsItem!]
 }

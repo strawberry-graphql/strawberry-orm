@@ -186,13 +186,15 @@ class AbstractTestQueryInputGeneration:
         UserInput = orm.input(User)
         assert hasattr(UserInput, "__strawberry_definition__")
 
-    def test_input_fields_are_all_optional(self, orm, User):
+    def test_input_fields_the_model_fills_in_are_optional(self, orm, User):
         UserInput = orm.input(User)
         definition = UserInput.__strawberry_definition__
-        for field in definition.fields:
-            assert field.default is strawberry.UNSET, (
-                f"Field {field.name} should default to UNSET"
-            )
+        optional = {
+            field.python_name
+            for field in definition.fields
+            if field.default is strawberry.UNSET
+        }
+        assert optional == {"created_at"}
 
     def test_input_excludes_relationships(self, orm, User):
         UserInput = orm.input(User)

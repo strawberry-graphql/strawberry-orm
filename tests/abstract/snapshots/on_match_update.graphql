@@ -10,7 +10,7 @@ type Query {
 
 input UpdatePostCreate {
   title: String
-  body: String
+  body: String!
 }
 
 input UpdatePostPatch {
@@ -40,7 +40,7 @@ input UpdatePostWhere {
 }
 
 input UpdateUserCreate {
-  name: String
+  name: String!
   email: String
   posts: [UpdateUserPostsItem!]
 }

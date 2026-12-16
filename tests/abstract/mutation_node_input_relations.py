@@ -30,6 +30,8 @@ POST_COLUMNS = {
     "createdAt": "DateTime",
     "wordCount": "Int",
 }
+#: A create requires the two a post cannot be without.
+NEW_POST_COLUMNS = {**POST_COLUMNS, "title": "String!", "body": "String!"}
 
 
 def _schema(**inputs: type) -> strawberry.Schema:
@@ -99,7 +101,7 @@ class AbstractTestExcludedRelations:
             ),
         )
         lists = {"tags": "[PostTagsRef!]", "comments": "[PostCommentsRef!]"}
-        assert shape(schema, "CreatePostNodeInput") == {**POST_COLUMNS, **lists}
+        assert shape(schema, "CreatePostNodeInput") == {**NEW_POST_COLUMNS, **lists}
         assert shape(schema, "UpdatePostNodeInput") == {
             **POST_COLUMNS,
             "id": "ID!",
@@ -126,7 +128,7 @@ class AbstractTestExcludedRelations:
             )
         )
         assert shape(schema, "CreatePostNodeInput") == {
-            **POST_COLUMNS,
+            **NEW_POST_COLUMNS,
             "tags": "[PostTagsRef!]",
             "comments": "[PostCommentsRef!]",
         }
@@ -241,7 +243,7 @@ class AbstractTestSensitiveRelations:
             "id": "ID!",
         }
         assert shape(schema, branch(schema, "CreateNode", "account")) == {
-            "name": "String",
+            "name": "String!",
             "pinned": "Boolean",
         }
         assert errors(
@@ -276,7 +278,7 @@ class AbstractTestPlainInputKeys:
 
     def test_the_foreign_key_a_link_sets_is_left_out(self, orm, models):
         schema = _schema(create=orm.input(models.Post), patch=orm.partial(models.Post))
-        assert shape(schema, "PostInput") == POST_COLUMNS
+        assert shape(schema, "PostInput") == NEW_POST_COLUMNS
         assert shape(schema, "PostPartialInput") == POST_COLUMNS
 
     def test_include_naming_it_keeps_it(self, orm, models):
@@ -284,5 +286,5 @@ class AbstractTestPlainInputKeys:
             create=orm.input(models.Post, include=["title", "author_id"]),
             patch=orm.partial(models.Post, include=["author_id"]),
         )
-        assert shape(schema, "PostInput") == {"title": "String", "authorId": "Int"}
+        assert shape(schema, "PostInput") == {"title": "String!", "authorId": "Int!"}
         assert shape(schema, "PostPartialInput") == {"authorId": "Int"}

@@ -92,7 +92,7 @@ def test_node_inputs_for_a_subclass_leave_out_what_its_bases_type_hides(orm):
     schema = _schema(
         create=orm.mutations.create_node_input(models=[Memo], name="Create")
     )
-    assert shape(schema, "CreateMemoNodeInput") == {"title": "String"}
+    assert shape(schema, "CreateMemoNodeInput") == {"title": "String!"}
 
 
 def test_an_input_for_a_subclass_naming_what_its_bases_type_hides_is_refused(orm):
@@ -126,7 +126,7 @@ def test_a_link_whose_renamed_foreign_key_is_excluded_is_left_out(orm, writer_hi
     schema = _schema(
         create=orm.mutations.create_node_input(models=[Article], name="Create")
     )
-    assert shape(schema, "CreateArticleNodeInput") == {"title": "String"}
+    assert shape(schema, "CreateArticleNodeInput") == {"title": "String!"}
 
 
 def test_a_projection_naming_a_link_whose_renamed_key_is_excluded_is_refused(

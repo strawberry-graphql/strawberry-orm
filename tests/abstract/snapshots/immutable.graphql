@@ -2,7 +2,7 @@ directive @oneOf on INPUT_OBJECT
 
 input FrozenPostCreate {
   title: String
-  body: String
+  body: String!
 }
 
 input FrozenPostUpsert {
@@ -22,7 +22,7 @@ input FrozenPostWhere {
 }
 
 input FrozenUserCreate {
-  name: String
+  name: String!
   email: String
   posts: [FrozenUserPostsItem!]
 }

@@ -2,14 +2,14 @@ directive @oneOf on INPUT_OBJECT
 
 input CreatePostNodeInput4fa1a6dd {
   title: String
-  body: String
+  body: String!
   isPublished: Boolean
   createdAt: DateTime
   wordCount: Int
 }
 
 input CreateUserNodeInputFa23ef24 {
-  name: String
+  name: String!
   email: String
   createdAt: DateTime
   posts: [UserPostsRef4fa1a6dd!]

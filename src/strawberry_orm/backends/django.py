@@ -309,6 +309,22 @@ class DjangoBackend(BaseBackend):
 
         return result
 
+    def _required_columns(self, model: type) -> set[str]:
+        # ``blank`` and ``editable=False`` are how a model says it fills the
+        # column in itself; Django sets one or both on an ``auto_now`` or
+        # generated column. ``db_default`` is new in Django 5.0.
+        return {
+            field.attname
+            for field in model._meta.concrete_fields  # type: ignore[attr-defined]
+            if field.editable
+            and not field.null
+            and not field.blank
+            and not field.has_default()
+            and getattr(field, "db_default", models.NOT_PROVIDED) is models.NOT_PROVIDED
+            # Saving a multi-table child links it to the parent row it writes.
+            and not getattr(field.remote_field, "parent_link", False)
+        }
+
     def _get_pk_names(self, model: type) -> set[str]:
         meta = model._meta  # type: ignore[attr-defined]
         if meta.pk is None:

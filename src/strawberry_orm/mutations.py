@@ -1122,6 +1122,12 @@ class MutationNamespace:
         row_keys = self._backend._row_keys(model)
         allowed_scalars = None if op_fields.fields is None else set(op_fields.fields)
         hidden = self._hidden_fields(model)
+        required: set[str] = set()
+        if operation == "create":
+            # An upsert that matches nothing seeds the new row from ``where``,
+            # so a column sent there need not be sent in ``create`` again.
+            seeded = self._policy_from_project(project).upsert_where or ()
+            required = self._backend._required_columns(model) - set(seeded)
 
         for (
             field_name,
@@ -1144,6 +1150,9 @@ class MutationNamespace:
             if field_name in row_keys:
                 continue
             if allowed_scalars is not None and field_name not in allowed_scalars:
+                continue
+            if field_name in required:
+                annotations[field_name] = field_type
                 continue
             annotations[field_name] = field_type | None
             defaults[field_name] = strawberry.UNSET

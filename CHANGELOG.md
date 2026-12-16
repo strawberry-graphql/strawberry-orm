@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.38.0
+
+### Fixed
+
+- **Generated create inputs did not require the columns the model requires.** `orm.input()` and the `create` of every node input typed each column as nullable, so a client could leave out a `NOT NULL` column with no default and learn of it only when the database refused the row. Such a column is now non-null (`title: String!`). One that something fills in stays optional: a default on the model or in the database, an autoincrement or generated column, a time the ORM stamps, and on Django `blank=True` or `editable=False`. `orm.partial()`, `update` inputs and `where` inputs are unchanged, as are output types, where `auto` already showed a `NOT NULL` column as non-null. Columns an `upsert.where` can match on stay optional in `create`, since a row created on a miss takes them from `where`. A link is still optional over a foreign key that is not nullable, because the same input creates rows nested under the parent that sets it.
+
+  This changes the generated schema, so check three things when you upgrade:
+  - A mutation that used an `orm.input()` type to update a row should use `orm.partial()`.
+  - A column filled in by a resolver, a repo hook such as `on_before_create`, an overridden `save()` or an event listener is now asked of the client. Leave it out with `exclude=` or a `_meta.create` list, or declare its default on the model.
+  - On Django, a text column without `blank=True` was saved as `""` when left out; it now has to be sent.
+
 ## 0.37.0
 
 ### Added
