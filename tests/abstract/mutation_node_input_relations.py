@@ -288,3 +288,109 @@ class AbstractTestPlainInputKeys:
         )
         assert shape(schema, "PostInput") == {"title": "String!", "authorId": "Int!"}
         assert shape(schema, "PostPartialInput") == {"authorId": "Int"}
+
+
+def _comment_project(**post: Any) -> dict[str, Any]:
+    """A comment and the post and author its two keys need, each upserted."""
+    return {
+        "_meta": {"name": "Comment", "create": ["body"], "upsert": {"where": ["body"]}},
+        "author": {"_meta": {"name": "CommentAuthor", "upsert": {"where": ["email"]}}},
+        "post": {"_meta": {"name": "CommentPost", "upsert": {"where": ["title"]}}},
+        **post,
+    }
+
+
+def _blog_schema(orm: Any, m: Any) -> strawberry.Schema:
+    project = {
+        "post": {
+            "_meta": {"name": "Post", "create": ["title", "body"]},
+            "author": {"_meta": {"name": "PostAuthor", "upsert": {"where": ["email"]}}},
+            "comments": _comment_project(),
+        },
+        "comment": _comment_project(),
+    }
+    return _schema(
+        create=orm.mutations.create_node_input(
+            models=[m.Post, m.Comment], project=project, name="CreateNode"
+        )
+    )
+
+
+class AbstractTestRequiredLinks:
+    """A link whose foreign key is required is required in ``create``, but for
+    the one a parent sets on a row created under it, which is left out."""
+
+    def test_a_row_created_on_its_own_requires_each_link(self, orm, models):
+        schema = _blog_schema(orm, models)
+        assert shape(schema, "CommentCreate") == {
+            "body": "String",
+            "post": "CommentPostLink!",
+            "author": "CommentAuthorLink!",
+        }
+        assert shape(schema, "PostCreate")["author"] == "PostAuthorLink!"
+
+    def test_a_row_created_under_its_parent_requires_the_others(self, orm, models):
+        schema = _blog_schema(orm, models)
+        assert shape(schema, "PostCommentsItem") == {
+            "create": "CommentCreateUnderPost",
+            "upsert": "CommentUpsertUnderPost",
+        }
+        assert shape(schema, "CommentCreateUnderPost") == {
+            "body": "String",
+            "author": "CommentAuthorLink!",
+        }
+        assert shape(schema, "CommentUpsertUnderPost") == {
+            "where": "CommentWhere!",
+            "create": "CommentCreateUnderPost",
+        }
+
+    def test_a_request_without_a_required_link_is_refused(self, orm, models):
+        schema = _blog_schema(orm, models)
+        assert errors(
+            schema,
+            'mutation { create(input: {post: {title: "T", body: "B", '
+            'author: {upsert: {where: {email: "a@example.com"}}}, '
+            'comments: [{create: {body: "C"}}]}}) }',
+        ) == [
+            "Expected value of type 'CommentCreateUnderPost' to include required "
+            "field 'author', found: { body: \"C\" }."
+        ]
+
+    def test_an_empty_link_is_refused(self, orm, models):
+        schema = _blog_schema(orm, models)
+        [message] = errors(
+            schema,
+            'mutation { create(input: {comment: {body: "C", author: {}, '
+            'post: {upsert: {where: {title: "T"}}}}}) }',
+        )
+        assert "CommentAuthorLink" in message and "exactly one" in message
+
+    def test_a_link_the_projection_leaves_out_keeps_the_type(self, orm, models):
+        """Without the link to leave out, a row under its parent is created
+        from the same type as on its own."""
+        project = {
+            "post": {
+                "_meta": {"name": "Post", "create": ["title", "body"]},
+                "comments": {"_meta": {"name": "Comment", "create": ["body"]}},
+            },
+            "comment": {"_meta": {"name": "Comment", "create": ["body"]}},
+        }
+        schema = _schema(
+            create=orm.mutations.create_node_input(
+                models=[models.Post, models.Comment], project=project, name="Root"
+            )
+        )
+        assert branch(schema, "PostCommentsItem", "create") == "CommentCreate"
+        assert "CommentCreateUnderPost" not in schema._schema.type_map
+
+    def test_an_unprojected_input_names_the_parent_it_is_under(self, orm, models):
+        schema = _schema(
+            create=orm.mutations.create_node_input(
+                models=[models.Post, models.Comment], name="Root"
+            )
+        )
+        assert shape(schema, "CreateCommentNodeInput")["post"].endswith("!")
+        under = branch(schema, "PostCommentsRef", "create")
+        assert under == "CreateCommentNodeInputUnderPost"
+        assert "post" not in shape(schema, under)
+        assert shape(schema, under)["author"].endswith("!")

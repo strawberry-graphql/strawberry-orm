@@ -120,9 +120,11 @@ PROJECTED_UNDECLARED_RELATION = """
             post: {
                 title: "Projected Post"
                 body: "Projected Body"
+                author: { create: { name: "Dana", email: "dana@example.com" } }
                 comments: [{
                     create: {
                         body: "Projected Comment"
+                        author: { create: { name: "Eve", email: "eve@example.com" } }
                         post: { create: { title: "Sneaked", body: "In" } }
                     }
                 }]
@@ -249,10 +251,25 @@ class UpsertNodeInputCases:
 
         posts_item = _field_types(user_create)["posts"]
         assert posts_item.__strawberry_definition__.name == "FurnishUserPostsItem"
+        # A post created under its author is given that author, so its type
+        # leaves the link out.
         post_create = _field_types(posts_item)["create"]
-        assert post_create.__strawberry_definition__.name == "FurnishPostCreate"
+        assert post_create.__strawberry_definition__.name == (
+            "FurnishPostCreateUnderAuthor"
+        )
+        assert "author" not in _field_types(post_create)
 
-        author_link = _field_types(post_create)["author"]
+        # Created on its own, a post has to be sent the author its key needs.
+        root_post_create = orm.mutations._create_input(
+            _field_types(posts_item)["create"].__orm_model__,
+            orm.mutations._child_project(
+                orm.mutations._normalize_model_project(User, _named_user_project()),
+                "posts",
+            ),
+        )
+        assert root_post_create.__strawberry_definition__.name == "FurnishPostCreate"
+        assert _optional_fields(root_post_create)["author"] is False
+        author_link = _field_types(root_post_create)["author"]
         assert author_link.__strawberry_definition__.name == "FurnishPostAuthorLink"
         assert _field_types(author_link)["create"] is user_create
 
