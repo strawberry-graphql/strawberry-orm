@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A create input left a required link optional, so a client could not tell a row needed it.** 0.38.0 made a `NOT NULL` column non-null in `create`, but kept every link optional, since one create input served a row created on its own and one nested under the parent that sets its key. So a comment nested under a post showed `author` as optional, though no parent sets it and the database refused the row without it, and introspection gave a client no way to know. A link whose foreign key is required is now non-null (`author: CommentAuthorLink!`). A row created under a parent is created from a type of its own without the link back to it, named for that link (`CommentCreateUnderPost`, `CommentUpsertUnderPost`), which still requires the others. The root type keeps its name, and a nested row keeps it too where the projection does not offer the link back or it is nullable.
+- **Columns an optional `upsert.where` can match on were optional in `create`.** A `where: True` or `optional: True` may leave each column out, so a row created on a miss could be seeded with none of them and `create` asked for none. Only the columns a `where` requires now go unasked in `create`.
+
+  This changes the generated schema, so check two things when you upgrade:
+  - A nested create or upsert whose projection offers a non-nullable link back to its parent has a new type name, ending in `Under<Link>`, and no longer has that link, which the writer refused anyway. A query naming the old type in a variable needs the new one.
+  - A create that left out a non-nullable link, or a column an optional `where` matches on, is refused by validation rather than by the database.
+
 ## 0.38.0
 
 ### Fixed

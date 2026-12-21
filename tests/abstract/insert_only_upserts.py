@@ -624,15 +624,32 @@ class AbstractTestValidation(Fixtures):
         assert "PersonRefWhere needs at least one field" in str(error)
         assert db.statements == []
 
-    async def test_a_nested_item_cannot_re_point_its_parent(self, db):
-        error = await db.error(
+    async def test_a_nested_item_cannot_re_point_its_parent(self, db, ada):
+        """An address created under a person is given that person: its type
+        offers no ``person``, and the writer refuses the root's type, which does."""
+        result = await db.run_query(
             f"""mutation {{ person(input: {{ {ADA_WHERE} create: {{ addresses: [
                 {{ create: {{ line1: "1 Main"
                               person: {{ upsert: {{ where: {{ id: "2" }} }} }} }} }}
             ] }} }}) }}"""
         )
-        assert isinstance(error, UpsertValidationError)
-        assert "AddressCreate.person cannot be set" in str(error)
+        [error] = result.errors or []
+        assert error.message.startswith(
+            "Expected value of type 'AddressCreateUnderPerson' not to include "
+            "unknown field 'person'"
+        )
+        T = db.T
+        link = T["AddressPersonLink"](
+            upsert=T["PersonRefUpsert"](where=T["PersonRefWhere"](id="2"))
+        )
+        item = T["PersonAddressesItem"](
+            create=T["AddressCreate"](line1="1 Main", person=link)
+        )
+        with pytest.raises(
+            UpsertValidationError,
+            match="Expected AddressCreateUnderPerson, got AddressCreate",
+        ):
+            await db.apply_refs(ada, "addresses", [item])
         assert db.statements == []
 
     async def test_where_and_create_must_agree(self, db):
@@ -1119,11 +1136,30 @@ class AbstractTestBooks(Fixtures):
         )
         assert (await db.reload(shelf.first)).prequel_id == 4
 
+    async def test_a_sequel_under_its_prequel_cannot_name_another(self, db, shelf):
+        """A link that need not be sent stays in the type a row under its
+        parent is created from, so the writer refuses it there."""
+        error = await db.error(
+            """mutation { editBook(input: {
+                where: { title: "First" }
+                update: { sequels: [{ create: {
+                    title: "Fourth"
+                    publisher: { upsert: { where: { id: "ACME" } } }
+                    prequel: { create: {
+                        title: "Zeroth", publisher: { upsert: { where: { id: "ACME" } } }
+                    } }
+                } }] }
+            }) }"""
+        )
+        assert isinstance(error, UpsertValidationError)
+        assert "EditBookCreate.prequel cannot be set" in str(error)
+        assert db.writes() == []
+
     async def test_a_missing_string_key_is_not_found(self, db, shelf):
         error = await db.error(
             """mutation { editBook(input: {
                 where: { title: "Fourth" }
-                create: { publisher: { upsert: { where: { id: "NOPE" } } } }
+                create: { title: "Fourth", publisher: { upsert: { where: { id: "NOPE" } } } }
             }) }"""
         )
         assert isinstance(error, UpsertNotFoundError)

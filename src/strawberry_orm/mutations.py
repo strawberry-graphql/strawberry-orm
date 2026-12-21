@@ -133,6 +133,9 @@ class RelationSpec:
     #: A reverse link whose foreign key is also the related row's primary key:
     #: moving a row to another parent gives it that parent's row's key.
     link_is_key: bool = False
+    #: A reverse link: the related row's own link back, which a row created
+    #: through this relation is given by its parent, so need not be sent.
+    back_link: str | None = None
 
 
 @dataclass(frozen=True)
@@ -230,9 +233,9 @@ class MutationNamespace:
     def __init__(self, backend: Any) -> None:
         self._backend = backend
         self._relation_cache: dict[type, dict[str, RelationSpec]] = {}
-        self._create_inputs: dict[tuple[type, Any], type] = {}
+        self._create_inputs: dict[tuple[type, Any, str | None], type] = {}
         self._update_inputs: dict[tuple[type, Any, bool], type] = {}
-        self._upsert_inputs: dict[tuple[type, Any, str | None], type] = {}
+        self._upsert_inputs: dict[tuple[type, Any, str | None, str | None], type] = {}
         self._where_inputs: dict[tuple[type, Any], type] = {}
         self._single_ops: dict[tuple[type, str | None, str, Any], type] = {}
         self._list_ops: dict[tuple[type, str | None, str, Any], type] = {}
@@ -853,11 +856,23 @@ class MutationNamespace:
             return None
         return project["_meta"].name
 
-    def _type_name(self, model: type, project: Any, kind: str, default: str) -> str:
+    def _type_name(
+        self,
+        model: type,
+        project: Any,
+        kind: str,
+        default: str,
+        *,
+        filled_by: str | None = None,
+    ) -> str:
         name = self._project_name(project)
+        under = self._filled_suffix(filled_by)
         if name is None:
-            return f"{default}{model.__name__}NodeInput{self._project_suffix(project)}"
-        return f"{name}{kind}"
+            return (
+                f"{default}{model.__name__}NodeInput{under}"
+                f"{self._project_suffix(project)}"
+            )
+        return f"{name}{kind}{under}"
 
     def _relation_type_name(
         self,
@@ -940,15 +955,24 @@ class MutationNamespace:
         cache[cache_key] = result
         return result
 
-    def _create_input(self, model: type, project: Any) -> type:
+    def _create_input(
+        self, model: type, project: Any, *, filled_by: str | None = None
+    ) -> type:
+        """The create input for *model*.
+
+        *filled_by* names the link a parent sets on a row created under it. When
+        that link would be required, the row gets a type of its own without it.
+        """
+        if not self._differs_under_parent(model, project, filled_by):
+            filled_by = None
         signature = self._project_signature(project)
-        cache_key = (model, signature)
+        cache_key = (model, signature, filled_by)
         if cache_key in self._create_inputs:
             return self._create_inputs[cache_key]
 
         op_fields = self._op_fields_for(project, "create", model)
         cls = type(
-            self._type_name(model, project, "Create", "Create"),
+            self._type_name(model, project, "Create", "Create", filled_by=filled_by),
             (),
             {},
         )
@@ -960,6 +984,7 @@ class MutationNamespace:
             project=project,
             op_fields=op_fields,
             include_id=False,
+            filled_by=filled_by,
         )
         result = strawberry.input(cls)
         result.__orm_model__ = model  # type: ignore[attr-defined]
@@ -1040,18 +1065,73 @@ class MutationNamespace:
         )
         return result
 
+    def _required_links(self, model: type) -> set[str]:
+        """The single links of *model* a new row needs: its key is required."""
+        required = self._backend._required_columns(model)
+        return {
+            name
+            for name, spec in self._relation_specs(model).items()
+            if spec.relation_mode == "forward_fk" and spec.fk_column in required
+        }
+
+    def _differs_under_parent(
+        self, model: type, project: Any, filled_by: str | None
+    ) -> bool:
+        """Whether a row created under a parent setting *filled_by* needs a
+        create input of its own: the one at the root would require that link."""
+        if filled_by is None or filled_by not in self._required_links(model):
+            return False
+        if project == _PROJECT_LEAF:
+            return False
+        named = set(project["relations"]) if isinstance(project, dict) else None
+        if named is not None and filled_by not in named:
+            return False
+        # Left out of every input of the model, as the inputs leave it out.
+        spec = self._relation_specs(model)[filled_by]
+        unwritable = self._hidden_fields(model) | self._backend._generic_key_columns(
+            model
+        )
+        return not (
+            self._written_by(spec) & unwritable
+            or self._backend._exclude_generated_sensitive_field(filled_by, named)
+        )
+
+    @staticmethod
+    def _filled_by(spec: RelationSpec) -> str | None:
+        """The link a row created through *spec* is given by its parent."""
+        return spec.back_link if spec.relation_mode == "reverse_fk" else None
+
+    @staticmethod
+    def _filled_suffix(filled_by: str | None) -> str:
+        if filled_by is None:
+            return ""
+        return "Under" + "".join(
+            part[:1].upper() + part[1:] for part in filled_by.split("_")
+        )
+
     def _upsert_input(
-        self, model: type, project: Any, *, name: str | None = None
+        self,
+        model: type,
+        project: Any,
+        *,
+        name: str | None = None,
+        filled_by: str | None = None,
     ) -> type:
+        policy = self._policy_from_project(project)
+        # Its ``create`` is the one that differs under a parent.
+        if not policy.offers("create") or not self._differs_under_parent(
+            model, project, filled_by
+        ):
+            filled_by = None
         signature = self._project_signature(project)
-        cache_key = (model, signature, name)
+        cache_key = (model, signature, name, filled_by)
         if cache_key in self._upsert_inputs:
             return self._upsert_inputs[cache_key]
 
-        policy = self._policy_from_project(project)
         on_match = policy.effective_on_match
         cls = type(
-            name or self._type_name(model, project, "Upsert", "Upsert"),
+            name
+            or self._type_name(model, project, "Upsert", "Upsert", filled_by=filled_by),
             (),
             {},
         )
@@ -1064,7 +1144,9 @@ class MutationNamespace:
                 f"{behaviour}"
             )
         if policy.offers("create"):
-            cls.__annotations__["create"] = self._create_input(model, project) | None
+            cls.__annotations__["create"] = (
+                self._create_input(model, project, filled_by=filled_by) | None
+            )
             cls.create = (
                 strawberry.field(
                     default=strawberry.UNSET,
@@ -1109,6 +1191,7 @@ class MutationNamespace:
         project: Any,
         op_fields: OpFields,
         include_id: bool,
+        filled_by: str | None = None,
     ) -> None:
         annotations: dict[str, Any] = {}
         defaults: dict[str, Any] = {}
@@ -1125,9 +1208,19 @@ class MutationNamespace:
         required: set[str] = set()
         if operation == "create":
             # An upsert that matches nothing seeds the new row from ``where``,
-            # so a column sent there need not be sent in ``create`` again.
-            seeded = self._policy_from_project(project).upsert_where or ()
+            # so a column sent there need not be sent in ``create`` again. A
+            # ``where`` whose fields are optional may leave it out, so then
+            # ``create`` still asks for it.
+            policy = self._policy_from_project(project)
+            seeded = () if policy.upsert_where_optional else (policy.upsert_where or ())
             required = self._backend._required_columns(model) - set(seeded)
+        # A link whose key is required is required too. The one a parent sets
+        # on a row created under it is left out below.
+        required_links = (
+            self._required_links(model) - {filled_by}
+            if operation == "create"
+            else set()
+        )
 
         for (
             field_name,
@@ -1166,6 +1259,9 @@ class MutationNamespace:
             for field_name, spec in relation_specs.items():
                 if named is not None and field_name not in named:
                     continue
+                # Its parent sets it, and refuses it sent.
+                if field_name == filled_by:
+                    continue
                 leaked = self._written_by(spec) & hidden
                 if leaked and named is not None:
                     raise ValueError(
@@ -1196,13 +1292,14 @@ class MutationNamespace:
                 relations[field_name] = spec
                 child_project = self._child_project(project, field_name)
                 if spec.kind == "single":
-                    annotations[field_name] = (
-                        self._single_relation_input(
-                            model, spec, child_project, owner_project=project
-                        )
-                        | None
+                    link = self._single_relation_input(
+                        model, spec, child_project, owner_project=project
                     )
-                    defaults[field_name] = strawberry.UNSET
+                    if field_name in required_links:
+                        annotations[field_name] = link
+                    else:
+                        annotations[field_name] = link | None
+                        defaults[field_name] = strawberry.UNSET
                 else:
                     ref = self._list_relation_ref_type(
                         model, spec, child_project, owner_project=project
@@ -1263,10 +1360,14 @@ class MutationNamespace:
                 f"requires at least one of create, update, upsert"
             )
 
+        filled_by = self._filled_by(spec)
         annotations: dict[str, Any] = {}
         if "create" in enabled:
             annotations["create"] = (
-                self._create_input(spec.related_model, child_project) | None
+                self._create_input(
+                    spec.related_model, child_project, filled_by=filled_by
+                )
+                | None
             )
             cls.create = strawberry.UNSET
         if "update" in enabled:
@@ -1276,7 +1377,10 @@ class MutationNamespace:
             cls.update = strawberry.UNSET
         if "upsert" in enabled:
             annotations["upsert"] = (
-                self._upsert_input(spec.related_model, child_project) | None
+                self._upsert_input(
+                    spec.related_model, child_project, filled_by=filled_by
+                )
+                | None
             )
             description = self._upsert_field_description(
                 spec.related_model, child_project
@@ -1353,8 +1457,9 @@ class MutationNamespace:
                 f"requires at least one operation"
             )
 
+        filled_by = self._filled_by(spec)
         create_type = (
-            self._create_input(spec.related_model, child_project)
+            self._create_input(spec.related_model, child_project, filled_by=filled_by)
             if "create" in enabled
             else None
         )
@@ -1365,7 +1470,7 @@ class MutationNamespace:
         else:
             update_type = False
         upsert_type = (
-            self._upsert_input(spec.related_model, child_project)
+            self._upsert_input(spec.related_model, child_project, filled_by=filled_by)
             if "upsert" in enabled
             else None
         )
@@ -1456,6 +1561,7 @@ def _django_relation_specs(
                 remote_attr=remote_field,
                 nullable=getattr(field.field, "null", False),
                 link_is_key=remote_field in row_keys_of(field.related_model),
+                back_link=remote_field,
             )
         elif isinstance(field, models.ForeignKey):
             specs[field.name] = RelationSpec(
@@ -1489,6 +1595,16 @@ def _sqlalchemy_relation_specs(
             )
         )
         deletes_orphans = bool(rel.cascade.delete_orphan)
+        # ``back_populates`` names it only when both sides do; a ``backref``
+        # is known by the reverse property alone.
+        back_link = next(
+            (
+                prop.key
+                for prop in rel._reverse_property
+                if prop.direction.name == "MANYTOONE"
+            ),
+            rel.back_populates,
+        )
         if rel.secondary is not None:
             specs[rel.key] = RelationSpec(
                 name=rel.key,
@@ -1508,6 +1624,7 @@ def _sqlalchemy_relation_specs(
                 nullable=keys_nullable,
                 deletes_orphans=deletes_orphans,
                 link_is_key=link_is_key,
+                back_link=back_link,
             )
         elif rel.direction.name == "ONETOMANY":
             # A one-to-one held by the related row's foreign key.
@@ -1520,6 +1637,7 @@ def _sqlalchemy_relation_specs(
                 nullable=keys_nullable,
                 deletes_orphans=deletes_orphans,
                 link_is_key=link_is_key,
+                back_link=back_link,
             )
         else:
             # The attribute, which ``exclude=`` names, not the database column.
@@ -1604,5 +1722,6 @@ def _tortoise_relation_specs(
                 remote_attr=remote_attr,
                 nullable=getattr(remote_fields.get(relation_field), "null", False),
                 link_is_key=remote_attr in row_keys_of(related_model),
+                back_link=remote_attr,
             )
     return specs

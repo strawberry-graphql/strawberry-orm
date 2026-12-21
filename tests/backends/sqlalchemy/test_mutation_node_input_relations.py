@@ -11,6 +11,7 @@ from strawberry_orm.types import auto
 from tests.abstract.mutation_node_input_relations import (
     AbstractTestExcludedRelations,
     AbstractTestPlainInputKeys,
+    AbstractTestRequiredLinks,
     AbstractTestSensitiveRelations,
     _schema,
     refused,
@@ -140,3 +141,7 @@ def test_a_projection_naming_a_link_whose_renamed_key_is_excluded_is_refused(
                 "writer": {"_meta": {"upsert": {"where": ["id"]}}},
             },
         )
+
+
+class TestRequiredLinks(AbstractTestRequiredLinks):
+    pass

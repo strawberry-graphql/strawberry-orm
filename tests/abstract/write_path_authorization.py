@@ -595,7 +595,9 @@ class AbstractTestUpsertSeed(Blog):
         return upsert(
             where=member(upsert, "where")(**where),
             create=member(upsert, "create")(
-                body="B", author=link(update=member(link, "update")(id="1"))
+                title=where["title"],
+                body="B",
+                author=link(update=member(link, "update")(id="1")),
             ),
         )
 

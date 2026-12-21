@@ -6,6 +6,7 @@ from strawberry_orm import StrawberryORM
 from tests.abstract.mutation_node_input_relations import (
     AbstractTestExcludedRelations,
     AbstractTestPlainInputKeys,
+    AbstractTestRequiredLinks,
     AbstractTestSensitiveRelations,
 )
 from tests.backends.django.account_models import Account, Role
@@ -33,4 +34,8 @@ class TestSensitiveRelations(AbstractTestSensitiveRelations):
 
 
 class TestPlainInputKeys(AbstractTestPlainInputKeys):
+    pass
+
+
+class TestRequiredLinks(AbstractTestRequiredLinks):
     pass

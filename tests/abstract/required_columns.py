@@ -83,8 +83,9 @@ class AbstractTestRequiredColumns:
         assert shape(schema, "TicketCreate") == {**REQUIRED, "title": "String"}
         assert shape(schema, "TicketPatch") == OPTIONAL
 
-    def test_an_upsert_matching_on_any_column_asks_for_none(self, orm, Ticket):
-        assert shape(_upsert(orm, Ticket, True), "TicketCreate") == OPTIONAL
+    def test_an_upsert_matching_on_any_column_still_asks_for_them(self, orm, Ticket):
+        """An optional ``where`` may leave a column out, so it seeds nothing."""
+        assert shape(_upsert(orm, Ticket, True), "TicketCreate") == REQUIRED
 
     def test_a_request_without_one_is_refused(self, orm, Ticket):
         schema = _schema(create=orm.input(Ticket))
