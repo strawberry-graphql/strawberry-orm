@@ -20,6 +20,11 @@ from strawberry import relay
 from strawberry_orm import StrawberryORM
 from strawberry_orm.relay import ORMListConnection
 from strawberry_orm.types import auto
+from tests.abstract.query_filter_relation_count import (
+    KEYLESS_ORG,
+    ORG_COUNTS,
+    make_org_schema,
+)
 
 
 class Base(DeclarativeBase):
@@ -30,7 +35,7 @@ class KeyedOrg(Base):
     __tablename__ = "test_to_field_org"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    code: Mapped[int] = mapped_column(unique=True)
+    code: Mapped[int | None] = mapped_column(unique=True)
     name: Mapped[str] = mapped_column(String(50))
     members: Mapped[list["KeyedMember"]] = relationship(
         back_populates="org", order_by="KeyedMember.id"
@@ -227,3 +232,12 @@ class TestToFieldKeys:
         assert run(schema, by_org % "Other") == {
             "members": {"edges": [{"node": {"name": "Carol"}}]}
         }
+
+    def test_counting_an_orgs_members_follows_the_key(self, run, session):
+        """An org with no code has no members, and is not left out for it."""
+        session.add(KeyedOrg(**KEYLESS_ORG))
+        session.commit()
+        orm = StrawberryORM.for_sqlalchemy(dialect="sqlite", warn_missing_scope=False)
+        schema = make_org_schema(orm, KeyedOrg, KeyedMember)
+        for query, found in ORG_COUNTS:
+            assert run(schema, query) == found

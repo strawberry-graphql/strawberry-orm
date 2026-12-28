@@ -32,6 +32,7 @@ from strawberry_orm.backends.filter_budget import (
     MAX_FILTER_VALUE_LENGTH,
     MAX_REGEX_FILTERS,
 )
+from strawberry_orm.backends.filter_count import annotate_filter_count
 from strawberry_orm.filters import (
     _CUSTOM_AGGREGATE_ATTR,
     _CUSTOM_FILTER_ATTR,
@@ -66,6 +67,18 @@ _FILTER_RELATION_PRESENCE_ERROR = (
 )
 
 _NOT_FILTERING: Any = object()
+
+
+def unknown_filter_key(filter_input: Any, key: str) -> ValueError:
+    """The refusal of a *key* set on *filter_input* that no builder applies.
+
+    Passed over, it would read as no condition and match every row.
+    """
+    return ValueError(
+        f"{type(filter_input).__name__} has no filter for {key!r}. Declare it as a "
+        f"@filter_field method on an orm.filter_type() class."
+    )
+
 
 #: What a client is told when the database refuses a statement a write runs.
 #: Its own error names tables and columns, and can carry the row's values.
@@ -2171,6 +2184,7 @@ class BaseBackend:
         FilterCls.not_ = strawberry.field(default=strawberry.UNSET, name="not")
         FilterCls.one_of = strawberry.UNSET
         _annotate_filter_relation_presence(FilterCls)
+        count_type = annotate_filter_count(FilterCls, f"{model.__name__}Count{suffix}")
 
         for fname in self_relations:
             object_annotations[fname] = FilterCls | None
@@ -2188,6 +2202,7 @@ class BaseBackend:
         FilterType = strawberry.input(FilterCls, one_of=True)
         FilterType._field_type = FieldType  # type: ignore[attr-defined]
         FilterType.__orm_model__ = model  # type: ignore[attr-defined]
+        FilterType._count_type = count_type  # type: ignore[attr-defined]
         if object_annotations:
             FilterType._object_type = ObjectType  # type: ignore[attr-defined]
             FilterType._relation_models = relation_models  # type: ignore[attr-defined]
@@ -2479,6 +2494,7 @@ class BaseBackend:
         FilterCls.not_ = strawberry.field(default=strawberry.UNSET, name="not")
         FilterCls.one_of = strawberry.UNSET
         _annotate_filter_relation_presence(FilterCls)
+        count_type = annotate_filter_count(FilterCls, f"{model.__name__}Count")
 
         ObjectType = None
         if object_annotations:
@@ -2495,6 +2511,7 @@ class BaseBackend:
 
         FilterType = strawberry.input(FilterCls, one_of=True)
         FilterType.__orm_model__ = model  # type: ignore[attr-defined]
+        FilterType._count_type = count_type  # type: ignore[attr-defined]
         if FieldType is not None:
             FilterType._field_type = FieldType  # type: ignore[attr-defined]
         if object_annotations:
@@ -4356,6 +4373,10 @@ class BaseBackend:
                 for container, label in holders[part]:
                     if container is not None:
                         dropped.setdefault(container, set()).add(label)
+        counted = self._counted_inputs(items, reached, cuts)
+        for _, item in items:
+            if getattr(item, "_count_type", None) is not None and item not in counted:
+                dropped.setdefault(item, set()).add("count")
         for container, labels in dropped.items():
             existing = cuts.get(container)
             names = (
@@ -4367,6 +4388,26 @@ class BaseBackend:
                 frozenset(names - labels), messages.get(container)
             )
         return cuts
+
+    def _counted_inputs(
+        self, items: list[tuple[type, Any]], reached: set[Any], cuts: dict[Any, Any]
+    ) -> set[Any]:
+        """The filters a to-many relation the schema keeps leads to.
+
+        ``count`` counts a parent's related rows, so any other filter has no
+        use for it.
+        """
+        counted: set[Any] = set()
+        for model, parent in items:
+            if not hasattr(parent, "_count_type"):
+                continue
+            cut = cuts.get(getattr(parent, "_object_type", None))
+            for relation, child in _relations_of(parent, reached):
+                if (cut is None or relation in cut.keep) and self.relation_hop(
+                    model, relation
+                ).many:
+                    counted.add(child)
+        return counted
 
     def _input_uses(
         self,

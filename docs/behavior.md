@@ -698,6 +698,33 @@ Object traversal composes with boolean operators and supports multi-level nestin
 
 The `object` type is `@oneOf`. Relations only appear in `object` if their target model already has a registered filter at the time `orm.filter()` is called -- register leaf models first. A model's filter built again once a related model has one differs from the first, so `orm.schema()` refuses a schema that uses both (see [orm.schema()](#ormschema)): of two models that relate to each other, the filter built first cannot traverse to the other. The same holds for `orm.order()` and `orm.group()`.
 
+#### Counting related rows
+
+The filter behind a to-many relation takes `count`, a condition on how many of the parent's related rows match:
+
+```graphql
+# Users with at least two published posts
+{
+  users(filter: {
+    object: { posts: { count: {
+      where: { field: { isPublished: { exact: true } } }
+      gte: 2
+    } } }
+  }) { name }
+}
+```
+
+- `where` is the related type's ordinary filter. Leave it out to count every related row.
+- The bounds are `exact`, `gte`, `lte`, `gt` and `lt`. Several may be set, and all must hold. A `count` that sets none is refused, since it would match every row.
+- Only rows the related type's `scope_rows` and the relation's `scope=` allow are counted, so the number does not tell that a hidden row exists.
+- `exact: 0` and `lte: 0` match a parent with no matching row. The count is never null, so `not` around the `object` matches exactly the rows it leaves out. A related row whose tested column is null does not pass `where`, and is not counted.
+- Reached through a to-one relation (`object: { parent: { object: { replies: { count: … } } } }`), a row with no parent has nothing to count and does not match, whatever the bounds.
+- A related row linked to its parent more than once through an association table counts once.
+- Like `isNull`, `count` goes directly under `object.<relation>`: put `not`, `all` and `any` around the `object`. Anywhere else, or on a to-one relation, it is refused.
+- What `where` holds counts against the request's filter limits as if it were written outside it, and `count` takes a level of `max_filter_depth`. There is no separate limit on counts, whose number the branch and depth limits bound. A count reads every matching related row, where an `object` condition can stop at the first: a correlated subquery per count on Django and SQLAlchemy, and a grouped one on Tortoise.
+
+The input is named `<Model>Count`. A schema built with `orm.schema()` has it only for models a list relation leads to. A `@filter_field` method named `count` keeps its name, and that filter has no `count` arm.
+
 #### Filter projection
 
 Pass `project={...}` to control which relations appear in `object` and how deep traversal can go:

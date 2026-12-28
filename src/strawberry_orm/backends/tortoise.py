@@ -23,6 +23,14 @@ from tortoise.queryset import QuerySet
 
 from strawberry_orm._quoting import quoted
 from strawberry_orm.backends.filter_budget import check_filter_budget
+from strawberry_orm.backends.filter_count import (
+    COUNT_BOUNDS,
+    COUNT_MISPLACED,
+    count_bounds,
+    is_count_arm,
+    refuse_to_one_count,
+    relation_count,
+)
 from strawberry_orm.backends.filter_pk_shortcut import (
     build_reference_object_filter_clause,
 )
@@ -52,6 +60,7 @@ from ._base import (
     read_record,
     renew_record,
     requested_aggregates,
+    unknown_filter_key,
     write_record,
 )
 
@@ -2280,6 +2289,16 @@ _LOOKUP_TO_TORTOISE: dict[str, str] = {
     "i_ends_with": "__iendswith",
 }
 
+#: How a count within each bound is told, and one outside it.
+_COUNT_WITHIN = {b: _LOOKUP_TO_TORTOISE[b] for b in COUNT_BOUNDS}
+_COUNT_OUTSIDE = {
+    "exact": "__not",
+    "gte": "__lt",
+    "lte": "__gt",
+    "gt": "__lte",
+    "lt": "__gte",
+}
+
 
 def _tortoise_relation_scope_q(
     backend: Any, model: type | None, relation: str, info: Any
@@ -2338,6 +2357,73 @@ def _tortoise_has_related(
         having = {f"{relation}__{related_pk}__in": Subquery(visible)}
     owners = model.filter(**having).values(pk_attr)  # type: ignore[attr-defined]
     return Q(**{f"{prefix}{pk_attr}__in": Subquery(owners)})
+
+
+def _tortoise_count_q(
+    backend: Any,
+    model: Any,
+    relation: str,
+    info: Any,
+    where: Any,
+    bounds: dict[str, int],
+    prefix: str,
+) -> Any:
+    """``Q`` on how many rows of a to-many *relation* match *where*.
+
+    The related rows that match and the scope allows are counted by parent in
+    a subquery, which has no group for a parent with none. So where none is
+    within *bounds*, the parents matched are those not in a group outside them.
+    """
+    from tortoise.expressions import Q, Subquery
+    from tortoise.functions import Count
+
+    related = backend._relation_target_model(model, relation)
+    related_pk = related._meta.pk_attr
+    kept = []
+    if where is not None:
+        kept.append(related.filter(_tortoise_checked_q(related, where)))
+    get_qs = backend.relation_scope(model, relation, info)
+    if get_qs is not None:
+        kept.append(_keyed_rows(get_qs(related.all(), info)))
+    field = model._meta.fields_map[relation]
+    if _relation_kind(field) == "BackwardFKRelation":
+        # Grouped by the key the related rows hold, without joining the parent.
+        parent_key = field.to_field_instance.model_field_name
+        group_key, counted, source = field.relation_field, related_pk, related
+    else:
+        parent_key = group_key = model._meta.pk_attr
+        counted, source = f"{relation}__{related_pk}", model
+    conditions = [Q(**{f"{key}__isnull": False}) for key in (group_key, counted)]
+    conditions += [
+        Q(**{f"{counted}__in": Subquery(rows.values(related_pk))}) for rows in kept
+    ]
+
+    none_matches = all(COUNT_BOUNDS[bound](0, value) for bound, value in bounds.items())
+    suffixes = _COUNT_OUTSIDE if none_matches else _COUNT_WITHIN
+    having = Q(
+        *(Q(**{f"_orm_count{suffixes[b]}": value}) for b, value in bounds.items()),
+        join_type=Q.OR if none_matches else Q.AND,
+    )
+    groups = (
+        source.filter(*conditions)
+        .annotate(_orm_count=Count(counted, distinct=True))
+        .group_by(group_key)
+        .filter(having)
+        .values(group_key)
+    )
+    pk_attr = model._meta.pk_attr
+    if parent_key != pk_attr:
+        # A key other than the primary one can be NULL, which is neither in the
+        # groups nor out of them, so the parents are told by their own key.
+        groups = model.filter(**{f"{parent_key}__in": Subquery(groups)}).values(pk_attr)
+    clause = Q(**{f"{prefix}{pk_attr}__in": Subquery(groups)})
+    if none_matches:
+        clause = ~clause
+    if prefix:
+        # Reached through a to-one that leads nowhere, there is no parent to
+        # count for, and NULL would leave the row out of a negation as well.
+        clause = Q(**{f"{prefix}{pk_attr}__isnull": False}) & clause
+    return clause
 
 
 def _build_tortoise_filter(
@@ -2401,6 +2487,8 @@ def _build_tortoise_filter(
 
             rel_name = _prefix.removesuffix("__")
             return Q(**{f"{rel_name}_id__isnull": val}), query
+        elif is_count_arm(filter_input, key):
+            raise ValueError(COUNT_MISPLACED)
         elif key == "field":
             clause = _build_tortoise_field_clause(
                 val,
@@ -2439,6 +2527,28 @@ def _build_tortoise_filter(
                         backend, model, rel_name, info, _prefix
                     )
                     return (~present if is_null_val else present), query
+                count = relation_count(nested_filter)
+                if count is not None:
+                    if kind not in _TO_MANY_REL_TYPES:
+                        refuse_to_one_count(rel_name)
+                    bounds = count_bounds(count)
+                    with past_a_hop():
+                        where, query = _build_tortoise_filter(
+                            count.where,
+                            query=query,
+                            model=backend._relation_target_model(model, rel_name),
+                            info=info,
+                            backend=backend,
+                            max_depth=max_depth,
+                            max_branches=max_branches,
+                            enable_regex=enable_regex,
+                            max_in_list_size=max_in_list_size,
+                            _depth=_depth + 2,
+                            _on_query=False,
+                        )
+                    return _tortoise_count_q(
+                        backend, model, rel_name, info, where, bounds, _prefix
+                    ), query
                 hop_prefix = "" if by_key else _prefix
                 reference = _tortoise_reference_key(model, rel_name)
                 if reference is not None:
@@ -2556,6 +2666,8 @@ def _build_tortoise_filter(
                 info=info,
             )
             return None, query
+        else:
+            raise unknown_filter_key(filter_input, key)
 
     return None, query
 

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.39.0
+
+### Added
+
+- **`count` on a to-many relation's filter: how many related rows match.** `customers(filter: {object: {orders: {count: {where: {field: {status: {exact: "open"}}}, gte: 2}}}})` keeps customers with at least two open orders. `where` is the related type's filter and is optional, and the bounds are `exact`, `gte`, `lte`, `gt` and `lt`, all of which must hold. Only rows the caller can see are counted, each once however often it is linked. It is refused with no bound, on a to-one relation, and anywhere but directly under `object.<relation>`. What `where` holds counts against the request's filter limits. See [Counting related rows](docs/behavior.md#counting-related-rows).
+
+  This adds a `<Model>Count` input to the schema for each model a filterable list relation leads to. An app with a type of its own by that name in the same schema has to rename one of them. A `@filter_field` method named `count` keeps working, and its filter has no `count` arm.
+
+### Fixed
+
+- **A filter key the library has no code for was read as no condition, so the filter matched every row.** This took a filter input with a key of the app's own that is not a `@filter_field`, such as a subclass of a generated filter with a field added. Setting such a key now raises `ValueError`, wherever in the filter it is. Declare it as a `@filter_field` method on an `orm.filter_type()` class.
+
 ## 0.38.0
 
 ### Fixed

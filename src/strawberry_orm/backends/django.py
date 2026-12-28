@@ -20,6 +20,13 @@ from strawberry.extensions import SchemaExtension
 from strawberry_orm._async import async_safe_resolver, materialize_result, run_sync
 from strawberry_orm._quoting import quoted
 from strawberry_orm.backends.filter_budget import check_filter_budget
+from strawberry_orm.backends.filter_count import (
+    COUNT_MISPLACED,
+    count_bounds,
+    is_count_arm,
+    refuse_to_one_count,
+    relation_count,
+)
 from strawberry_orm.backends.filter_pk_shortcut import (
     build_reference_object_filter_clause,
 )
@@ -54,6 +61,7 @@ from ._base import (
     renew_record,
     requested_aggregates,
     signed_value,
+    unknown_filter_key,
     write_record,
 )
 
@@ -3098,6 +3106,59 @@ def _django_custom_filter_q(
     return Q(**{f"{prefix}pk__in": narrowed.values("pk")})
 
 
+def _django_count_q(
+    model: Any,
+    relation: str,
+    scoped: Any,
+    where: Any,
+    bounds: dict[str, int],
+    prefix: str,
+) -> Any:
+    """``Q`` on how many rows of a to-many *relation* match *where*.
+
+    One correlated ``COUNT`` per parent, of the rows *scoped* allows, compared
+    with every bound. A many-to-many can link a pair of rows more than once,
+    so there each related row is counted once.
+    """
+    from django.db.models import F, Func, IntegerField, OuterRef, Q, Subquery
+    from django.db.models.lookups import (
+        Exact,
+        GreaterThan,
+        GreaterThanOrEqual,
+        LessThan,
+        LessThanOrEqual,
+    )
+
+    lookups = {
+        "exact": Exact,
+        "gte": GreaterThanOrEqual,
+        "lte": LessThanOrEqual,
+        "gt": GreaterThan,
+        "lt": LessThan,
+    }
+    field = model._meta.get_field(relation)
+    conditions = [] if where is None else [where]
+    if scoped is not None:
+        conditions.insert(0, Q(pk__in=scoped.values("pk")))
+    # A plain function rather than an aggregate, which Django would group by
+    # the parent's key, giving no row at all where nothing matches.
+    number = (
+        Func(F("pk"), template="COUNT(DISTINCT %(expressions)s)")
+        if field.many_to_many
+        else Func(template="COUNT(*)")
+    )
+    number.output_field = IntegerField()
+    rows = field.related_model._base_manager.filter(
+        *conditions, **{f"{field.remote_field.name}__pk": OuterRef(f"{prefix}pk")}
+    )
+    counted = Subquery(rows.order_by().values(_orm_count=number))
+    # Reached through a to-one that leads nowhere, there is no parent to count for.
+    clause = Q(**{f"{prefix}pk__isnull": False}) if prefix else Q()
+    for bound, value in bounds.items():
+        clause &= Q(lookups[bound](counted, value))
+    return clause
+
+
 def _build_django_filter(
     filter_input: Any,
     *,
@@ -3157,6 +3218,8 @@ def _build_django_filter(
 
                 raise ValueError(_FILTER_RELATION_PRESENCE_ERROR)
             return Q(**{f"{_prefix}isnull": val}), query
+        elif is_count_arm(filter_input, key):
+            raise ValueError(COUNT_MISPLACED)
         elif key == "field":
             clause = _build_django_field_clause(
                 val,
@@ -3191,6 +3254,28 @@ def _build_django_filter(
                         return (~scope_q if is_null_val else scope_q), query
                     if link is not None:
                         return Q(**{f"{_prefix}{rel_name}__isnull": is_null_val}), query
+                count = relation_count(nested_filter)
+                if count is not None:
+                    if link is None:
+                        refuse_to_one_count(rel_name)
+                    bounds = count_bounds(count)
+                    with past_a_hop():
+                        where, query = _build_django_filter(
+                            count.where,
+                            query=query,
+                            model=rel_model,
+                            info=info,
+                            backend=backend,
+                            max_depth=max_depth,
+                            max_branches=max_branches,
+                            enable_regex=enable_regex,
+                            max_in_list_size=max_in_list_size,
+                            _depth=_depth + 2,
+                            _on_query=False,
+                        )
+                    return _django_count_q(
+                        model, rel_name, scoped, where, bounds, _prefix
+                    ), query
                 reference = (
                     _django_reference_key(model, rel_name)
                     if model is not None
@@ -3306,6 +3391,8 @@ def _build_django_filter(
                 info=info,
             )
             return None, query
+        else:
+            raise unknown_filter_key(filter_input, key)
 
     return None, query
 

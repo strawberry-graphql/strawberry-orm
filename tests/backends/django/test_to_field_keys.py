@@ -13,11 +13,16 @@ from strawberry import relay
 from strawberry_orm import StrawberryORM
 from strawberry_orm.relay import ORMListConnection
 from strawberry_orm.types import auto
+from tests.abstract.query_filter_relation_count import (
+    KEYLESS_ORG,
+    ORG_COUNTS,
+    make_org_schema,
+)
 
 
 class KeyedOrg(models.Model):
     id = models.AutoField(primary_key=True)
-    code = models.IntegerField(unique=True)
+    code = models.IntegerField(unique=True, null=True)
     name = models.CharField(max_length=50)
 
     class Meta:
@@ -212,3 +217,11 @@ class TestToFieldKeys:
         assert run(schema, by_org % "Other") == {
             "members": {"edges": [{"node": {"name": "Carol"}}]}
         }
+
+    def test_counting_an_orgs_members_follows_the_key(self, orgs):
+        """An org with no code has no members, and is not left out for it."""
+        KeyedOrg.objects.create(**KEYLESS_ORG)
+        orm = StrawberryORM.for_django(warn_missing_scope=False)
+        schema = make_org_schema(orm, KeyedOrg, KeyedMember)
+        for query, found in ORG_COUNTS:
+            assert run(schema, query) == found

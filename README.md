@@ -412,6 +412,14 @@ Register a related model's filter first, or `object:` cannot reach it. `orm.sche
 { posts(filter: { object: { author: { field: { name: { exact: "Alice" } } } } }) { title } }
 ```
 
+Across a to-many relation, `count` asks how many related rows match. `where` is the related type's own filter and is optional; the bounds are `exact`, `gte`, `lte`, `gt` and `lt`, at least one is required, and all that are set must hold. Only rows the caller can see are counted. [How counts work](docs/behavior.md#counting-related-rows).
+
+```graphql
+{ users(filter: { object: { posts: { count: {
+    where: { field: { isPublished: { exact: true } } }, gte: 2
+} } } }) { name } }
+```
+
 `project=` limits which relations appear and how deep traversal goes. `None` includes every relation with a registered filter, `{}` is scalar lookups only, `{"author": {}}` includes `author` as a leaf, and `{"post": {"author": {}}}` allows one more hop.
 
 The shape is a recursive `@oneOf` of `field`, `all`, `any`, `not`, and `oneOf`. String lookups: `exact`, `neq`, `contains`, `iContains`, `startsWith`, `iStartsWith`, `endsWith`, `iEndsWith`, `inList`, `notInList`, `isNull`. `regex` and `iRegex` are off. `enable_regex_filters=True` turns them on and raises `ValueError` on Tortoise. [Which patterns are refused](docs/behavior.md#filter-shape).

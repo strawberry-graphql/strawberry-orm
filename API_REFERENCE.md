@@ -50,7 +50,7 @@ Accepted by all three constructors.
 | `batch_writes` | `False` | Read the rows a list's upserts match, and the rows its items name by key, together before its first item is written; put a write's updates, links and (where the database returns the keys of a bulk insert) new rows off, and write them together before the next read. See [Batched writes](docs/behavior.md#batched-writes-batch_writes). |
 | `max_write_items` | `None` | Cap the items one `apply_upsert` or `apply_ref_list` carries: the root, each `apply_ref_list` item, and each item of a list at any depth. Checked before anything is written; more raises `UpsertValidationError`. A positive `int`. |
 | `default_query_limit` | `None` | Cap each connection page (its size when `first`/`last` are not given), each generated root list, and each root list an `@orm.field.eager()` or `orm.field.lazy(filters=…, order=…)` resolver returns as a query, after its filter, order and scope. Nested relation lists, and a resolver's own query on a field with no generated filter or order, are not capped. |
-| `max_filter_depth` | `10` | Cap filter nesting: each `not`, `all` / `any` / `oneOf` entry and `object` hop is a level, the foreign-key shortcut included. |
+| `max_filter_depth` | `10` | Cap filter nesting: each `not`, `all` / `any` / `oneOf` entry, `object` hop and `count` is a level, the foreign-key shortcut included. |
 | `max_filter_branches` | `50` | Cap the `all` / `any` / `oneOf` entries across one filter argument, each reference to a variable included. |
 | `max_in_list_size` | `500` | Cap the `inList` / `notInList` values (two per `range`) across one filter argument, each reference to a variable included. |
 | `max_regex_filters` | `3` | Cap the `regex` and `iRegex` lookups across one filter argument and across one request. |
@@ -213,6 +213,8 @@ Generated per column type, and exported so you can reference them in custom filt
 | `DateComparisonLookup`, `DateTimeComparisonLookup`, `TimeComparisonLookup` | as the numeric lookups |
 | `BooleanLookup` | `exact`, `neq`, `is_null` |
 | `IDLookup`, `ReferenceLookup` | `exact`, `neq`, `is_null`, `in_list`, `not_in_list` |
+
+A filter reached through a to-many relation also takes `count`, a generated `<Model>Count` input with `where` (the related filter) and the bounds `exact`, `gte`, `lte`, `gt` and `lt`. See [Counting related rows](docs/behavior.md#counting-related-rows).
 
 ---
 

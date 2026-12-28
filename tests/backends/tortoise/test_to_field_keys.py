@@ -14,11 +14,16 @@ from tortoise.models import Model
 from strawberry_orm import StrawberryORM
 from strawberry_orm.relay import ORMListConnection
 from strawberry_orm.types import auto
+from tests.abstract.query_filter_relation_count import (
+    KEYLESS_ORG,
+    ORG_COUNTS,
+    make_org_schema,
+)
 
 
 class KeyedOrg(Model):
     id = fields.IntField(primary_key=True)
-    code = fields.IntField(unique=True)
+    code = fields.IntField(unique=True, null=True)
     name = fields.CharField(max_length=50)
 
     members: fields.ReverseRelation["KeyedMember"]
@@ -211,3 +216,11 @@ class TestToFieldKeys:
         assert await run(schema, by_org % "Other") == {
             "members": {"edges": [{"node": {"name": "Carol"}}]}
         }
+
+    async def test_counting_an_orgs_members_follows_the_key(self, orgs):
+        """An org with no code has no members, and is not left out for it."""
+        await KeyedOrg.create(**KEYLESS_ORG)
+        orm = StrawberryORM.for_tortoise(warn_missing_scope=False)
+        schema = make_org_schema(orm, KeyedOrg, KeyedMember)
+        for query, found in ORG_COUNTS:
+            assert await run(schema, query) == found

@@ -26,6 +26,8 @@ from typing import Any
 
 import strawberry
 
+from strawberry_orm.backends.filter_count import COUNT_BOUNDS, is_count_arm
+
 #: How many ``regex`` and ``iRegex`` lookups a request's filters hold, by default.
 MAX_REGEX_FILTERS = 3
 #: How many characters a request's text lookups hold in all, by default.
@@ -61,7 +63,7 @@ def check_filter_budget(
     """Refuse *filter_input* when, taken whole, it is over a limit.
 
     ``max_branches`` counts the entries of every ``all``, ``any`` and
-    ``oneOf`` list, and ``max_values`` every ``inList`` and ``notInList``
+    ``oneOf`` list, those in a ``count``'s ``where`` included, and ``max_values`` every ``inList`` and ``notInList``
     value and the two ends of every ``range``. ``max_regex_filters`` counts
     every ``regex`` and ``iRegex`` lookup, ``max_text_length`` the
     characters of every text lookup, and ``max_value_length`` the characters
@@ -112,6 +114,9 @@ def check_filter_budget(
                         f"Filter lists over {max_values} values in total; "
                         f"maximum is {max_values}"
                     )
+            elif is_count_arm(node, key):
+                pending.append((value.where, depth + 1))
+                size += sum(_size(getattr(value, bound)) for bound in COUNT_BOUNDS)
             else:
                 size += _size(value)
             _check_costs((regexes, text, size), limits, "Filter has")

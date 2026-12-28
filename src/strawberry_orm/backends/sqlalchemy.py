@@ -39,8 +39,17 @@ from strawberry_orm.backends._base import (
     raised_by_orm,
     requested_aggregates,
     signed_value,
+    unknown_filter_key,
 )
 from strawberry_orm.backends.filter_budget import check_filter_budget
+from strawberry_orm.backends.filter_count import (
+    COUNT_BOUNDS,
+    COUNT_MISPLACED,
+    count_bounds,
+    is_count_arm,
+    refuse_to_one_count,
+    relation_count,
+)
 from strawberry_orm.backends.filter_pk_shortcut import (
     build_reference_object_filter_clause,
 )
@@ -3984,6 +3993,44 @@ def _says_only_where(scoped: Any, related: type) -> bool:
     )
 
 
+def _sa_related_count(relationship_prop: Any, criteria: list[Any]) -> Any:
+    """How many rows of a to-many relationship meet *criteria*, for each parent.
+
+    Read off the ``EXISTS`` that ``any()`` builds, so the join, the aliases of a
+    relationship back to its own table and the correlation are those an
+    ``object:`` hop gets. Through a ``secondary``, which can link a pair of
+    rows more than once, each related row is counted once.
+    """
+    from sqlalchemy import and_, func
+    from sqlalchemy import inspect as sa_inspect
+
+    exists = (
+        relationship_prop.any(and_(*criteria))
+        if criteria
+        else (relationship_prop.any())
+    )
+    related = exists.element.element
+    prop = relationship_prop.property
+    if prop.secondary is None:
+        return related.with_only_columns(func.count()).scalar_subquery()
+    # The related rows' own FROM, which any() lists ahead of the secondary.
+    rows = related._from_obj[0]
+    # Kept from the adaption of an enclosing any() on the same table, as any()
+    # keeps its own criteria.
+    keys = [
+        rows.corresponding_column(key)._annotate({"no_replacement_traverse": True})
+        for key in sa_inspect(prop.mapper.class_).primary_key
+    ]
+    if len(keys) == 1:
+        return related.with_only_columns(
+            func.count(keys[0].distinct())
+        ).scalar_subquery()
+    # Not every database counts distinct tuples, so the groups are counted: as
+    # many rows as there are groups, each holding their number, or none.
+    groups = related.with_only_columns(func.count().over()).group_by(*keys).limit(1)
+    return func.coalesce(groups.scalar_subquery(), 0)
+
+
 def _build_sa_filter(
     filter_input: Any,
     model: type,
@@ -4035,6 +4082,8 @@ def _build_sa_filter(
             from strawberry_orm.backends._base import _FILTER_RELATION_PRESENCE_ERROR
 
             raise ValueError(_FILTER_RELATION_PRESENCE_ERROR)
+        elif is_count_arm(filter_input, key):
+            raise ValueError(COUNT_MISPLACED)
         elif key == "field":
             clause = _build_sa_field_clause(
                 val,
@@ -4086,6 +4135,27 @@ def _build_sa_filter(
                     )
                     return clause, query
                 rel_model = relationship_prop.property.mapper.class_
+                count = relation_count(nested_filter)
+                if count is not None:
+                    if not relationship_prop.property.uselist:
+                        refuse_to_one_count(rel_name)
+                    bounds = count_bounds(count)
+                    with past_a_hop():
+                        where, query = _build_sa_filter(
+                            count.where,
+                            rel_model,
+                            **{**recurse_kw, "query": query, "_depth": _depth + 2},
+                        )
+                    counted = _sa_related_count(
+                        relationship_prop,
+                        [c for c in (scope_criteria, where) if c is not None],
+                    )
+                    return and_(
+                        *(
+                            COUNT_BOUNDS[bound](counted, value)
+                            for bound, value in bounds.items()
+                        )
+                    ), query
                 reference = _sa_reference_key(relationship_prop)
                 if reference is not None:
                     local_col, key = reference
@@ -4178,6 +4248,8 @@ def _build_sa_filter(
                 info=info,
             )
             return None, query
+        else:
+            raise unknown_filter_key(filter_input, key)
 
     return None, query
 
