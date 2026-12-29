@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.40.1
+
+### Fixed
+
+- **`not` around a to-one relation dropped the rows with no related row.** `comments(filter: {not: {object: {parent: {field: {id: {exact: 1}}}}}})` left out every comment with no parent, since its null foreign key compares as `NULL` and so does the negation. On SQLAlchemy this took a relation matched by its key alone; on Tortoise, one matched by any column, where the related type has no `scope_rows`. Such rows are now kept, as on Django.
+
+  On Tortoise a condition past a hop now needs a related row, as it already did on SQLAlchemy and into a type with `scope_rows`. `{object: {parent: {field: {body: {isNull: true}}}}}` no longer matches a comment with no parent: ask for those with `{object: {parent: {isNull: true}}}`.
+- **On Tortoise, `not` around `notInList` did nothing.** `{not: {field: {name: {notInList: ["Alice"]}}}}` matched every row but Alice's. It now matches hers alone.
+
 ## 0.40.0
 
 ### Added

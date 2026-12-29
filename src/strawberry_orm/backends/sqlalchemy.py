@@ -4419,6 +4419,7 @@ def _build_sa_filter(
                         max_branches=max_branches,
                         max_depth=max_depth,
                         depth=_depth + 1,
+                        key_is_set=local_col.isnot(None),
                         local_col=local_col,
                         enable_regex=enable_regex,
                         max_in_list_size=max_in_list_size,

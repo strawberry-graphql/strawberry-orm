@@ -2464,11 +2464,6 @@ class _RowQ(Q):
     def __bool__(self) -> bool:
         return True
 
-    def __invert__(self) -> Q:
-        negated = Q(self)
-        negated.negate()
-        return negated
-
     def resolve(self, resolve_context: Any) -> Any:
         from tortoise.query_utils import QueryModifier
 
@@ -2776,6 +2771,28 @@ class _Joined(Term):  # type: ignore[misc]
         return f"({self.left.get_sql(ctx)} || {self.right.get_sql(ctx)})"
 
 
+class _NotQ(Q):
+    """*condition* negated, also when it is itself a ``NOT IN``.
+
+    pypika keeps a ``NOT IN`` as a flag on the ``IN``, which negating it again
+    sets once more rather than clears, so ``~`` would leave it as it is.
+    """
+
+    __slots__ = ()
+
+    def __init__(self, condition: Q) -> None:
+        super().__init__(condition)
+
+    def resolve(self, resolve_context: Any) -> Any:
+        from tortoise.query_utils import QueryModifier
+
+        resolved = self.children[0].resolve(resolve_context)
+        criterion = resolved.where_criterion
+        if getattr(criterion, "_is_negated", False):
+            return QueryModifier(where_criterion=Not(criterion), joins=resolved.joins)
+        return ~resolved
+
+
 def _build_tortoise_filter(
     filter_input: Any,
     *,
@@ -2961,6 +2978,7 @@ def _build_tortoise_filter(
                         max_branches=max_branches,
                         max_depth=max_depth,
                         depth=_depth + 1,
+                        key_is_set=Q(**{f"{hop_prefix}{fk_col}__isnull": False}),
                         fk_prefix=f"{hop_prefix}{fk_col}",
                         enable_regex=enable_regex,
                         max_in_list_size=max_in_list_size,
@@ -2998,6 +3016,17 @@ def _build_tortoise_filter(
                         _prefix=f"{hop_prefix}{rel_name}__",
                         _on_query=False,
                     )
+                if (
+                    nested_clause is not None
+                    and backend is not None
+                    and model is not None
+                    and is_null_val in (strawberry.UNSET, None)
+                ):
+                    # Joined, a row with no related row reads NULL throughout,
+                    # which a ``not`` further out would leave as NULL.
+                    related = backend._relation_target_model(model, rel_name)
+                    present = f"{hop_prefix}{rel_name}__{related._meta.pk_attr}"
+                    nested_clause = Q(**{f"{present}__isnull": False}) & nested_clause
                 if nested_clause is None or not by_key:
                     return nested_clause, query
                 if scope_q is not None:
@@ -3041,7 +3070,7 @@ def _build_tortoise_filter(
             return result, query
         elif key == "not_":
             inner, query = _build_tortoise_filter(val, **{**recurse_kw, "query": query})
-            return (~inner if inner is not None else None), query
+            return (_NotQ(inner) if inner is not None else None), query
         elif key == "one_of":
             if len(val) > max_branches:
                 raise ValueError(

@@ -6,6 +6,8 @@ import pytest
 
 from strawberry_orm import StrawberryORM
 from tests.abstract.filter_to_one_presence import (
+    AbstractTestAHopNeedsARelatedRow,
+    AbstractTestNotThroughAnUnscopedToOne,
     AbstractTestToOnePresenceIntoAScopedType,
     AbstractTestToOnePresenceOfAReadableRow,
 )
@@ -48,4 +50,12 @@ class TestToOnePresenceIntoAScopedType(AbstractTestToOnePresenceIntoAScopedType)
 
 
 class TestToOnePresenceOfAReadableRow(AbstractTestToOnePresenceOfAReadableRow):
+    pass
+
+
+class TestNotThroughAnUnscopedToOne(AbstractTestNotThroughAnUnscopedToOne):
+    pass
+
+
+class TestAHopNeedsARelatedRow(AbstractTestAHopNeedsARelatedRow):
     pass
