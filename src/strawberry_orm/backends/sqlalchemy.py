@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from decimal import Decimal
+from functools import partial
 from typing import Any
 
 import strawberry
@@ -41,7 +42,23 @@ from strawberry_orm.backends._base import (
     signed_value,
     unknown_filter_key,
 )
+from strawberry_orm.backends.filter_aggregate import (
+    AGGREGATE_MISPLACED,
+    aggregate_bounds,
+    is_aggregate_arm,
+    refuse_median,
+    refuse_to_one_aggregate,
+    relation_aggregate,
+)
 from strawberry_orm.backends.filter_budget import check_filter_budget
+from strawberry_orm.backends.filter_compare import (
+    DATE,
+    DATETIME,
+    FilterRow,
+    is_compare_arm,
+    read_comparison,
+    reads_outer_rows,
+)
 from strawberry_orm.backends.filter_count import (
     COUNT_BOUNDS,
     COUNT_MISPLACED,
@@ -3856,7 +3873,13 @@ _LOOKUP_TO_SA_OP: dict[str, str] = {
 
 
 def _sa_relation_scope_criteria(
-    backend: Any, model: type, relation: str, info: Any, query: Any = None
+    backend: Any,
+    model: type,
+    relation: str,
+    info: Any,
+    query: Any = None,
+    *,
+    aliased: bool = False,
 ) -> tuple[Any | None, Any]:
     """Criteria limiting *relation* to the rows its type's scope allows.
 
@@ -3866,6 +3889,10 @@ def _sa_relation_scope_criteria(
     across intact, and *query*, the statement the criteria go in, comes back
     carrying its ``with_loader_criteria``. Any ``scope=`` on this edge is
     applied too, so a filter cannot reach rows the read path hides.
+
+    *aliased* says the criteria will be read off an alias of the related
+    table. The subquery then keeps reading the table itself, which is what a
+    ``with_loader_criteria`` it carries applies to.
     """
     if backend is None:
         return None, query
@@ -3880,8 +3907,11 @@ def _sa_relation_scope_criteria(
     lifted = _liftable_criteria(scoped, related, model)
     if lifted is not None:
         return lifted, query
+    kept = _kept_keys(scoped)
+    if aliased:
+        kept = kept._annotate(_AS_WRITTEN)
     return (
-        _whole_key_in(_get_sa_pk_columns(related), _kept_keys(scoped)),
+        _whole_key_in(_get_sa_pk_columns(related), kept),
         _carrying(query, scoped),
     )
 
@@ -3993,16 +4023,58 @@ def _says_only_where(scoped: Any, related: type) -> bool:
     )
 
 
-def _sa_related_count(relationship_prop: Any, criteria: list[Any]) -> Any:
-    """How many rows of a to-many relationship meet *criteria*, for each parent.
+#: Marks an expression SQLAlchemy leaves as it is when it reads the ones around
+#: it off an alias.
+_AS_WRITTEN = {"no_replacement_traverse": True}
+
+
+def _sa_aliased_hop(relationship_prop: Any) -> tuple[Any, Any, Any | None]:
+    """*relationship_prop* to an alias of its table, for rows read further in.
+
+    A filter can come back to a table it has been through (a post, its author,
+    their posts), and unaliased the inner of the two rows is the one its
+    columns name. Returns the relationship, what reads an expression over the
+    related class off the alias, and the criterion for the alias's rows to be
+    of that class.
+    """
+    from sqlalchemy.orm import aliased
+    from sqlalchemy.sql.util import ClauseAdapter
+
+    mapper = relationship_prop.property.mapper
+    # An alias of a class with no table of its own is given its discriminator
+    # unaliased by ``any()``, so the class that has the table is aliased.
+    whole = mapper
+    while whole.single:
+        whole = whole.inherits
+    entity = aliased(whole.class_)
+    adapter = ClauseAdapter(sa_inspect(entity).selectable)
+    of_class = (
+        None
+        if whole is mapper
+        else mapper.polymorphic_on.in_(
+            [each.polymorphic_identity for each in mapper.self_and_descendants]
+        )
+    )
+    return relationship_prop.of_type(entity), adapter.traverse, of_class
+
+
+def _sa_column(model: type, name: str) -> Any:
+    """The SQL expression of *model*'s column attribute *name*."""
+    return getattr(model, name).expression
+
+
+def _sa_related_value(
+    relationship_prop: Any, criteria: list[Any], value: Any = None, column: Any = None
+) -> Any:
+    """What *value* makes of a to-many relationship's rows meeting *criteria*.
 
     Read off the ``EXISTS`` that ``any()`` builds, so the join, the aliases of a
     relationship back to its own table and the correlation are those an
-    ``object:`` hop gets. Through a ``secondary``, which can link a pair of
-    rows more than once, each related row is counted once.
+    ``object:`` hop gets. *value* is given *column* as the related rows have
+    it; without one, the rows are counted. Through a ``secondary``, which can
+    link a pair of rows more than once, each related row is read once.
     """
-    from sqlalchemy import and_, func
-    from sqlalchemy import inspect as sa_inspect
+    from sqlalchemy import and_, func, select
 
     exists = (
         relationship_prop.any(and_(*criteria))
@@ -4012,15 +4084,23 @@ def _sa_related_count(relationship_prop: Any, criteria: list[Any]) -> Any:
     related = exists.element.element
     prop = relationship_prop.property
     if prop.secondary is None:
-        return related.with_only_columns(func.count()).scalar_subquery()
+        read = func.count() if value is None else value(column)
+        return related.with_only_columns(read).scalar_subquery()
     # The related rows' own FROM, which any() lists ahead of the secondary.
     rows = related._from_obj[0]
     # Kept from the adaption of an enclosing any() on the same table, as any()
     # keeps its own criteria.
     keys = [
-        rows.corresponding_column(key)._annotate({"no_replacement_traverse": True})
+        rows.corresponding_column(key)._annotate(_AS_WRITTEN)
         for key in sa_inspect(prop.mapper.class_).primary_key
     ]
+    if value is not None:
+        once = related.with_only_columns(
+            *(key.label(f"_orm_key{i}") for i, key in enumerate(keys)),
+            column.label("_orm_value"),
+        )
+        once = once.distinct().subquery()
+        return select(value(once.c._orm_value)).scalar_subquery()
     if len(keys) == 1:
         return related.with_only_columns(
             func.count(keys[0].distinct())
@@ -4029,6 +4109,126 @@ def _sa_related_count(relationship_prop: Any, criteria: list[Any]) -> Any:
     # many rows as there are groups, each holding their number, or none.
     groups = related.with_only_columns(func.count().over()).group_by(*keys).limit(1)
     return func.coalesce(groups.scalar_subquery(), 0)
+
+
+def _sa_filter_aggregate(function: str, column: Any, dialect: str) -> Any:
+    """The SQL aggregate *function* of *column*, typed as a bound on it is bound."""
+    from sqlalchemy import Float, type_coerce
+
+    value = _sa_aggregate(function, column, dialect)
+    # A bound on whole numbers' total or average need not be a whole number.
+    if function == "avg" or (
+        function == "sum" and _sa_python_type(column.type) is not Decimal
+    ):
+        return type_coerce(value, Float)
+    return value
+
+
+def _sa_aggregate_clause(
+    relationship_prop: Any,
+    model: type,
+    criteria: list[Any],
+    bounds: list[Any],
+    read: Any,
+    dialect: str,
+    max_in_list_size: int,
+) -> Any:
+    """Whether what each of *bounds* reads over a relationship's rows passes it.
+
+    *read* reads an expression over *model*, the related class, off the alias
+    *relationship_prop* leads to.
+    """
+    from sqlalchemy import and_, func
+
+    clauses = []
+    for bound in bounds:
+        column = read(_sa_column(model, bound.column))._annotate(_AS_WRITTEN)
+        value = _sa_related_value(
+            relationship_prop,
+            criteria,
+            partial(_sa_filter_aggregate, bound.function, dialect=dialect),
+            column,
+        )
+        if bound.function == "sum":
+            value = func.coalesce(value, 0, type_=value.type)
+        clauses += _build_lookup_clauses(
+            value, bound.lookup, max_in_list_size=max_in_list_size
+        )
+    return and_(*clauses)
+
+
+def _sa_compare_clause(compare: Any, row: FilterRow, info: Any, dialect: str) -> Any:
+    """Whether the column *compare* names passes each of its tests on *row*."""
+    from sqlalchemy import and_
+
+    comparison = read_comparison(compare, row, info)
+    left = comparison.column
+    clauses = []
+    for test, operand in comparison.tests:
+        column = _sa_column(operand.column.row.model, operand.column.name)
+        if operand.up:
+            if operand.column.row.source is not None:
+                column = operand.column.row.source(column)
+            column = column._annotate(_AS_WRITTEN)
+        if operand.times is not None:
+            column = column * operand.times
+        # A date tested against a datetime is read as the start of its day.
+        as_datetime = DATETIME in (left.kind, operand.kind)
+        right = _sa_moved(
+            column,
+            operand.column.kind,
+            operand.plus,
+            as_datetime=as_datetime,
+            dialect=dialect,
+        )
+        tested = _sa_moved(
+            _sa_column(left.row.model, left.name),
+            left.kind,
+            None,
+            as_datetime=as_datetime,
+            dialect=dialect,
+        )
+        clauses.append(getattr(tested, _LOOKUP_TO_SA_OP[test])(right))
+    return and_(*clauses)
+
+
+def _sa_moved(
+    column: Any, kind: str, by: Any, *, as_datetime: bool, dialect: str
+) -> Any:
+    """*column*, of *kind*, moved *by* a number or a duration, or as it is.
+
+    SQLite keeps a date and a datetime as text, compared as text, so there a
+    date read *as_datetime* is given a time, and a moved one is written as the
+    column's own values are, down to the fraction of a second.
+    """
+    from sqlalchemy import String, func, type_coerce
+
+    if not isinstance(by, datetime.timedelta) and by is not None:
+        return column + by
+    if dialect == "sqlite":
+        if kind == DATE and as_datetime:
+            column = type_coerce(column, String).op("||")(" 00:00:00.000000")
+        if by is None:
+            return column
+        text = type_coerce(column, String)
+        if not as_datetime:
+            return func.strftime("%Y-%m-%d", text, f"{by.days:+d} days", type_=String)
+        seconds = by.days * 86_400 + by.seconds
+        whole = func.strftime(
+            "%Y-%m-%d %H:%M:%S",
+            func.substr(text, 1, 19),
+            f"{seconds:+d} seconds",
+            type_=String,
+        )
+        return whole.op("||")(func.substr(text, 20))
+    if by is None:
+        return column
+    if not dialect.startswith("postgres"):
+        raise ValueError(
+            f"Adding a duration in a filter is supported on PostgreSQL and "
+            f"SQLite, not {dialect}."
+        )
+    return column + by
 
 
 def _build_sa_filter(
@@ -4044,12 +4244,14 @@ def _build_sa_filter(
     max_in_list_size: int = 500,
     _depth: int = 0,
     _on_query: bool = True,
+    _row: FilterRow | None = None,
 ) -> tuple[Any, Any]:
     """Return ``(clause | None, query)``.
 
     A ``@filter_field`` narrows *query* itself only while the filter so far
     is a plain AND at the top (``_on_query``). Anywhere else - under
     ``not:``, ``any:``, ``oneOf:`` or ``object:`` - it becomes a clause.
+    *_row* is the row the filter is about, for a comparison further in to read.
     """
     from sqlalchemy import and_, not_, or_
 
@@ -4061,6 +4263,8 @@ def _build_sa_filter(
 
     fields = filter_input.__class__.__dataclass_fields__
     custom_filters = getattr(type(filter_input), "_custom_filters", {})
+    row = _row or FilterRow(type(filter_input), model)
+    dialect = getattr(backend, "_dialect", "postgresql")
     recurse_kw = dict(
         query=query,
         info=info,
@@ -4071,6 +4275,7 @@ def _build_sa_filter(
         max_in_list_size=max_in_list_size,
         _depth=_depth + 1,
         _on_query=False,
+        _row=row,
     )
 
     for key in fields:
@@ -4084,6 +4289,10 @@ def _build_sa_filter(
             raise ValueError(_FILTER_RELATION_PRESENCE_ERROR)
         elif is_count_arm(filter_input, key):
             raise ValueError(COUNT_MISPLACED)
+        elif is_aggregate_arm(filter_input, key):
+            raise ValueError(AGGREGATE_MISPLACED)
+        elif is_compare_arm(filter_input, key):
+            return _sa_compare_clause(val, row, info, dialect), query
         elif key == "field":
             clause = _build_sa_field_clause(
                 val,
@@ -4104,8 +4313,10 @@ def _build_sa_filter(
                 relationship_prop = getattr(model, rel_name)
                 # Traversal reaches the related table directly, so the related
                 # type's row scoping has to be re-applied here or it is bypassed.
+                aggregate = relation_aggregate(nested_filter)
+                aliased = aggregate is not None or reads_outer_rows(nested_filter)
                 scope_criteria, query = _sa_relation_scope_criteria(
-                    backend, model, rel_name, info, query
+                    backend, model, rel_name, info, query, aliased=aliased
                 )
                 is_null_val = getattr(nested_filter, "is_null", strawberry.UNSET)
                 if is_null_val is not strawberry.UNSET and is_null_val is not None:
@@ -4135,6 +4346,43 @@ def _build_sa_filter(
                     )
                     return clause, query
                 rel_model = relationship_prop.property.mapper.class_
+                rel_row = row.hop(type(nested_filter), rel_model)
+                of_class = None
+                if aliased:
+                    relationship_prop, rel_row.source, of_class = _sa_aliased_hop(
+                        relationship_prop
+                    )
+
+                def _criteria(
+                    *criteria: Any, read: Any = rel_row.source, also: Any = of_class
+                ) -> list[Any]:
+                    given = [c for c in (also, *criteria) if c is not None]
+                    return given if read is None else [read(c) for c in given]
+
+                if aggregate is not None:
+                    if not relationship_prop.property.uselist:
+                        refuse_to_one_aggregate(rel_name)
+                    bounds = aggregate_bounds(aggregate)
+                    with past_a_hop():
+                        where, query = _build_sa_filter(
+                            aggregate.where,
+                            rel_model,
+                            **{
+                                **recurse_kw,
+                                "query": query,
+                                "_depth": _depth + 2,
+                                "_row": rel_row,
+                            },
+                        )
+                    return _sa_aggregate_clause(
+                        relationship_prop,
+                        rel_model,
+                        _criteria(scope_criteria, where),
+                        bounds,
+                        rel_row.source,
+                        dialect,
+                        max_in_list_size,
+                    ), query
                 count = relation_count(nested_filter)
                 if count is not None:
                     if not relationship_prop.property.uselist:
@@ -4144,11 +4392,15 @@ def _build_sa_filter(
                         where, query = _build_sa_filter(
                             count.where,
                             rel_model,
-                            **{**recurse_kw, "query": query, "_depth": _depth + 2},
+                            **{
+                                **recurse_kw,
+                                "query": query,
+                                "_depth": _depth + 2,
+                                "_row": rel_row,
+                            },
                         )
-                    counted = _sa_related_count(
-                        relationship_prop,
-                        [c for c in (scope_criteria, where) if c is not None],
+                    counted = _sa_related_value(
+                        relationship_prop, _criteria(scope_criteria, where)
                     )
                     return and_(
                         *(
@@ -4181,11 +4433,10 @@ def _build_sa_filter(
                     inner, query = _build_sa_filter(
                         nested_filter,
                         rel_model,
-                        **{**recurse_kw, "query": query},
+                        **{**recurse_kw, "query": query, "_row": rel_row},
                     )
                 if inner is not None:
-                    if scope_criteria is not None:
-                        inner = and_(scope_criteria, inner)
+                    inner = and_(*_criteria(scope_criteria, inner))
                     if relationship_prop.property.uselist:
                         return relationship_prop.any(inner), query
                     else:
@@ -4804,8 +5055,7 @@ def _sa_aggregate(name: str, column: Any, dialect: str) -> Any:
     from sqlalchemy import Float, func, type_coerce
 
     if name == "median":
-        if not dialect.startswith("postgres"):
-            raise ValueError(f"median is supported on PostgreSQL, not {dialect}.")
+        refuse_median(dialect)
         return type_coerce(func.percentile_cont(0.5).within_group(column), Float)
     return getattr(func, name)(column)
 

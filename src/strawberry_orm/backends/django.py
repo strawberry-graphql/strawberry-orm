@@ -13,13 +13,31 @@ from typing import Any
 
 import strawberry
 from django.db import models
-from django.db.models import Aggregate, FloatField, Model, QuerySet
+from django.db.models import Aggregate, FloatField, Model, QuerySet, lookups
 from django.db.models.deletion import Collector
+from django.db.models.functions import Cast
 from strawberry.extensions import SchemaExtension
 
 from strawberry_orm._async import async_safe_resolver, materialize_result, run_sync
 from strawberry_orm._quoting import quoted
+from strawberry_orm.backends.filter_aggregate import (
+    AGGREGATE_MISPLACED,
+    EXTREME_AGGREGATES,
+    aggregate_bounds,
+    is_aggregate_arm,
+    refuse_median,
+    refuse_to_one_aggregate,
+    relation_aggregate,
+)
 from strawberry_orm.backends.filter_budget import check_filter_budget
+from strawberry_orm.backends.filter_compare import (
+    DATE,
+    DATETIME,
+    FilterRow,
+    is_compare_arm,
+    needs_row_of_its_own,
+    read_comparison,
+)
 from strawberry_orm.backends.filter_count import (
     COUNT_MISPLACED,
     count_bounds,
@@ -3159,6 +3177,158 @@ def _django_count_q(
     return clause
 
 
+class _Midnight(Cast):
+    """A date as the datetime its day starts at.
+
+    SQLite keeps both as text, compared as text, so there it is written as
+    Django writes that datetime.
+    """
+
+    def __init__(self, date: Any) -> None:
+        super().__init__(date, models.DateTimeField())
+
+    def as_sqlite(self, compiler: Any, connection: Any, **extra: Any) -> Any:
+        return self.as_sql(
+            compiler, connection, template="(%(expressions)s || ' 00:00:00')", **extra
+        )
+
+
+def _django_vendor(query: Any, model: Any) -> str:
+    """The database *query*, or without one a read of *model*, runs on."""
+    from django.db import connections, router
+
+    using = router.db_for_read(model) if query is None else query.db
+    return connections[using].vendor
+
+
+def _django_tests(value: Any, tests: list[tuple[str, Any]]) -> Any:
+    """``Q`` on *value*, an expression, passing each of *tests* of a lookup."""
+    from django.db.models import Q
+
+    clause = Q()
+    for test, given in tests:
+        if test == "range":
+            given = (given.start, given.end)
+        negated = test in ("neq", "not_in_list")
+        name = {
+            "neq": "exact",
+            "in_list": "in",
+            "not_in_list": "in",
+            "is_null": "isnull",
+        }.get(test, test)
+        passed = Q(value.output_field.get_lookup(name)(value, given))
+        clause &= ~passed if negated else passed
+    return clause
+
+
+_DJANGO_COMPARE_LOOKUPS = {
+    "exact": lookups.Exact,
+    "neq": lookups.Exact,
+    "gt": lookups.GreaterThan,
+    "gte": lookups.GreaterThanOrEqual,
+    "lt": lookups.LessThan,
+    "lte": lookups.LessThanOrEqual,
+}
+
+
+def _django_related_to(model: Any, relation: str, outer: Any) -> dict[str, Any]:
+    """Lookups keeping the rows *relation* leads to from one row of *model*.
+
+    *outer* makes the reference to a column of that row.
+    """
+    field = model._meta.get_field(relation)
+    if field.concrete and not field.many_to_many:
+        return {far.attname: outer(near.attname) for near, far in field.related_fields}
+    return {f"{field.remote_field.name}__pk": outer("pk")}
+
+
+def _django_aggregate_q(
+    model: Any, relation: str, scoped: Any, where: Any, bounds: list[Any]
+) -> Any:
+    """``Q`` on what each of *bounds* reads over the rows of a to-many *relation*.
+
+    A correlated subquery per bound, over the rows *scoped* allows that match
+    *where*. A many-to-many can link a pair of rows more than once, so there
+    the related rows are those among the linked, each read once.
+    """
+    from django.db.models import F, FloatField, Func, OuterRef, Q, Subquery
+    from django.db.models.functions import Coalesce
+
+    field = model._meta.get_field(relation)
+    related = field.related_model
+    conditions = [] if where is None else [where]
+    if scoped is not None:
+        conditions.insert(0, Q(pk__in=scoped.values("pk")))
+    if field.many_to_many:
+        linked = related._base_manager.filter(
+            **_django_related_to(model, relation, lambda key: OuterRef(OuterRef(key)))
+        )
+        rows = related._base_manager.filter(*conditions, pk__in=linked.values("pk"))
+    else:
+        rows = related._base_manager.filter(
+            *conditions, **_django_related_to(model, relation, OuterRef)
+        )
+    clause = Q()
+    for bound in bounds:
+        lookup = bound.lookup
+        output: Any = (
+            related._meta.get_field(bound.column)
+            if bound.function in EXTREME_AGGREGATES
+            else FloatField()
+        )
+        # Plain functions rather than aggregates, which Django would group by
+        # the parent's key.
+        median = bound.function == "median"
+        read = Func(
+            F(bound.column),
+            function=_Median.function if median else bound.function.upper(),
+            template=_Median.template if median else Func.template,
+            output_field=output,
+        )
+        value: Any = Subquery(
+            rows.order_by().values(_orm_value=read), output_field=output
+        )
+        if bound.function == "sum":
+            value = Coalesce(value, 0.0, output_field=output)
+        if isinstance(lookup, DateTimeComparisonLookup):
+            lookup = _aware_lookup(lookup)
+        clause &= _django_tests(value, replace(bound, lookup=lookup).tests)
+    return clause
+
+
+def _django_compare_q(compare: Any, row: FilterRow, info: Any) -> Any:
+    """``Q`` on the column *compare* names passing each of its tests on *row*.
+
+    The row is the query's own, and one further out that of an enclosing
+    query: every hop around a comparison is a subquery.
+    """
+    from django.db.models import F, OuterRef
+
+    comparison = read_comparison(compare, row, info)
+    left = comparison.column
+    clause = models.Q()
+    for test, operand in comparison.tests:
+        right: Any = operand.column.name
+        for _ in range(operand.up):
+            right = OuterRef(right)
+        if not operand.up:
+            right = F(right)
+        value: Any = F(left.name)
+        # A date tested against a datetime is read as the start of its day.
+        if DATETIME in (left.kind, operand.kind):
+            if operand.column.kind == DATE:
+                right = _Midnight(right)
+            if left.kind == DATE:
+                value = _Midnight(value)
+        if operand.times is not None:
+            right = right * operand.times
+        if operand.plus is not None:
+            right = right + operand.plus
+        passed = models.Q(_DJANGO_COMPARE_LOOKUPS[test](value, right))
+        clause &= ~passed if test == "neq" else passed
+    return clause
+
+
 def _build_django_filter(
     filter_input: Any,
     *,
@@ -3173,12 +3343,14 @@ def _build_django_filter(
     _depth: int = 0,
     _prefix: str = "",
     _on_query: bool = True,
+    _row: FilterRow | None = None,
 ) -> tuple[Any, Any]:
     """Return ``(Q_clause | None, query)``.
 
     A ``@filter_field`` narrows *query* itself only while the filter so far
     is a plain AND at the top (``_on_query``). Anywhere else - under
     ``not:``, ``any:``, ``oneOf:`` or ``object:`` - it becomes a clause.
+    *_row* is the row the filter is about, for a comparison further in to read.
     """
     from django.db.models import Q
 
@@ -3191,6 +3363,7 @@ def _build_django_filter(
     fields = filter_input.__class__.__dataclass_fields__
     custom_filters = getattr(type(filter_input), "_custom_filters", {})
     custom_filter_keys = frozenset(custom_filters.keys())
+    row = _row or FilterRow(type(filter_input), model)
     recurse_kw = dict(
         query=query,
         model=model,
@@ -3203,6 +3376,7 @@ def _build_django_filter(
         _depth=_depth + 1,
         _prefix=_prefix,
         _on_query=False,
+        _row=row,
     )
 
     for key in fields:
@@ -3220,6 +3394,10 @@ def _build_django_filter(
             return Q(**{f"{_prefix}isnull": val}), query
         elif is_count_arm(filter_input, key):
             raise ValueError(COUNT_MISPLACED)
+        elif is_aggregate_arm(filter_input, key):
+            raise ValueError(AGGREGATE_MISPLACED)
+        elif is_compare_arm(filter_input, key):
+            return _django_compare_q(val, row, info), query
         elif key == "field":
             clause = _build_django_field_clause(
                 val,
@@ -3254,6 +3432,32 @@ def _build_django_filter(
                         return (~scope_q if is_null_val else scope_q), query
                     if link is not None:
                         return Q(**{f"{_prefix}{rel_name}__isnull": is_null_val}), query
+                rel_row = row.hop(type(nested_filter), rel_model)
+                aggregate = relation_aggregate(nested_filter)
+                if aggregate is not None:
+                    if link is None:
+                        refuse_to_one_aggregate(rel_name)
+                    bounds = aggregate_bounds(aggregate)
+                    if any(bound.function == "median" for bound in bounds):
+                        refuse_median(_django_vendor(query, rel_model))
+                    with past_a_hop():
+                        where, query = _build_django_filter(
+                            aggregate.where,
+                            query=query,
+                            model=rel_model,
+                            info=info,
+                            backend=backend,
+                            max_depth=max_depth,
+                            max_branches=max_branches,
+                            enable_regex=enable_regex,
+                            max_in_list_size=max_in_list_size,
+                            _depth=_depth + 2,
+                            _on_query=False,
+                            _row=rel_row,
+                        )
+                    return _django_aggregate_q(
+                        model, rel_name, scoped, where, bounds
+                    ), query
                 count = relation_count(nested_filter)
                 if count is not None:
                     if link is None:
@@ -3272,6 +3476,7 @@ def _build_django_filter(
                             max_in_list_size=max_in_list_size,
                             _depth=_depth + 2,
                             _on_query=False,
+                            _row=rel_row,
                         )
                     return _django_count_q(
                         model, rel_name, scoped, where, bounds, _prefix
@@ -3299,6 +3504,7 @@ def _build_django_filter(
                         if scope_q is not None:
                             fk_clause = scope_q & fk_clause
                         return fk_clause, query
+                apart = link is not None or needs_row_of_its_own(nested_filter)
                 with past_a_hop():
                     nested_clause, query = _build_django_filter(
                         nested_filter,
@@ -3311,10 +3517,11 @@ def _build_django_filter(
                         enable_regex=enable_regex,
                         max_in_list_size=max_in_list_size,
                         _depth=_depth + 1,
-                        _prefix="" if link is not None else f"{_prefix}{rel_name}__",
+                        _prefix="" if apart else f"{_prefix}{rel_name}__",
                         _on_query=False,
+                        _row=rel_row,
                     )
-                if nested_clause is None or link is None:
+                if nested_clause is None or not apart:
                     if nested_clause is not None and scope_q is not None:
                         nested_clause = scope_q & nested_clause
                     return nested_clause, query
@@ -3326,7 +3533,10 @@ def _build_django_filter(
                 if scoped is not None:
                     conditions.insert(0, Q(pk__in=scoped.values("pk")))
                 related = rel_model._base_manager.filter(  # type: ignore[union-attr]
-                    *conditions, **{f"{link}__pk": OuterRef(f"{_prefix}pk")}
+                    *conditions,
+                    **_django_related_to(
+                        model, rel_name, lambda key: OuterRef(f"{_prefix}{key}")
+                    ),
                 )
                 return Exists(related), query
         elif key == "all":

@@ -27,10 +27,20 @@ from graphql import get_named_type, is_abstract_type
 from strawberry.types.cast import TYPE_CAST_ATTRIBUTE, get_strawberry_type_cast
 from strawberry.types.field import StrawberryField
 
+from strawberry_orm.backends.filter_aggregate import (
+    EXTREME_AGGREGATES,
+    FILTER_AGGREGATES,
+    NUMBER_AGGREGATES,
+    annotate_filter_aggregate,
+)
 from strawberry_orm.backends.filter_budget import (
     MAX_FILTER_TEXT_LENGTH,
     MAX_FILTER_VALUE_LENGTH,
     MAX_REGEX_FILTERS,
+)
+from strawberry_orm.backends.filter_compare import (
+    annotate_filter_compare,
+    comparable_columns,
 )
 from strawberry_orm.backends.filter_count import annotate_filter_count
 from strawberry_orm.filters import (
@@ -920,7 +930,7 @@ def _input_parts(item: Any) -> list[tuple[str | None, Any, Any]]:
     """Each part an input is cut in, as ``(field on its container, part, container)``.
 
     A filter or order is cut in its ``field``, ``object`` and ``objects``
-    parts. Aggregates
+    parts, and a filter in the bounds its ``aggregate`` takes. Aggregates
     are cut in each sub-aggregate and in the group key, which has no container
     to drop it from: a connection that groups needs one.
     """
@@ -936,7 +946,21 @@ def _input_parts(item: Any) -> list[tuple[str | None, Any, Any]]:
             (key, getattr(item, f"_{key}_type", None), item)
             for key in ("field", "object", "objects")
         ]
+        aggregate = getattr(item, "_aggregate_type", None)
+        if aggregate is not None:
+            parts += [
+                (key, aggregate._number_type, aggregate) for key in NUMBER_AGGREGATES
+            ]
+            parts += [
+                (key, aggregate._extreme_type, aggregate) for key in EXTREME_AGGREGATES
+            ]
     return [(label, part, container) for label, part, container in parts if part]
+
+
+def _aggregates_of(item: Any) -> set[str]:
+    """The functions *item*'s ``aggregate`` offers before it is cut."""
+    fields = item._aggregate_type.__strawberry_definition__.fields
+    return {f.python_name for f in fields} & set(FILTER_AGGREGATES)
 
 
 def _names_a_relation(label: str | None, field: Any) -> bool:
@@ -971,6 +995,32 @@ def _annotate_filter_relation_presence(FilterCls: type) -> None:
     """Add ``is_null`` for FK presence when the filter is used under ``object``."""
     FilterCls.__annotations__["is_null"] = bool | None
     FilterCls.is_null = strawberry.UNSET
+
+
+def _annotate_column_arms(
+    filter_cls: type,
+    model: type,
+    field_type: Any,
+    fields_meta: list[tuple[str, type, bool, type | None]],
+    *,
+    suffix: str = "",
+    base: Any = None,
+) -> tuple[dict[str, Any], type | None]:
+    """Add the arms that name columns, ``compare`` and ``aggregate``.
+
+    They name those *field_type*, the filter's own ``field``, offers. Returns
+    those with their types, and the input ``aggregate`` takes.
+    """
+    offered = (
+        set()
+        if field_type is None
+        else {f.python_name for f in field_type.__strawberry_definition__.fields}
+    )
+    column_types = {name: type_ for name, type_, *_ in fields_meta if name in offered}
+    annotate_filter_compare(filter_cls, column_types)
+    return column_types, annotate_filter_aggregate(
+        filter_cls, model.__name__, suffix, column_types, base
+    )
 
 
 def _keep_declared_metadata(cls: type, *generated: type | None) -> None:
@@ -2185,6 +2235,17 @@ class BaseBackend:
         FilterCls.one_of = strawberry.UNSET
         _annotate_filter_relation_presence(FilterCls)
         count_type = annotate_filter_count(FilterCls, f"{model.__name__}Count{suffix}")
+        shares_columns = base_filter is not None and (
+            getattr(base_filter, "_field_type", None) is FieldType
+        )
+        column_types, aggregate_type = _annotate_column_arms(
+            FilterCls,
+            model,
+            FieldType,
+            fields_meta,
+            suffix=suffix,
+            base=base_filter if shares_columns else None,
+        )
 
         for fname in self_relations:
             object_annotations[fname] = FilterCls | None
@@ -2203,6 +2264,8 @@ class BaseBackend:
         FilterType._field_type = FieldType  # type: ignore[attr-defined]
         FilterType.__orm_model__ = model  # type: ignore[attr-defined]
         FilterType._count_type = count_type  # type: ignore[attr-defined]
+        FilterType._column_types = column_types  # type: ignore[attr-defined]
+        FilterType._aggregate_type = aggregate_type  # type: ignore[attr-defined]
         if object_annotations:
             FilterType._object_type = ObjectType  # type: ignore[attr-defined]
             FilterType._relation_models = relation_models  # type: ignore[attr-defined]
@@ -2495,6 +2558,9 @@ class BaseBackend:
         FilterCls.one_of = strawberry.UNSET
         _annotate_filter_relation_presence(FilterCls)
         count_type = annotate_filter_count(FilterCls, f"{model.__name__}Count")
+        column_types, aggregate_type = _annotate_column_arms(
+            FilterCls, model, FieldType, fields_meta
+        )
 
         ObjectType = None
         if object_annotations:
@@ -2512,6 +2578,8 @@ class BaseBackend:
         FilterType = strawberry.input(FilterCls, one_of=True)
         FilterType.__orm_model__ = model  # type: ignore[attr-defined]
         FilterType._count_type = count_type  # type: ignore[attr-defined]
+        FilterType._column_types = column_types  # type: ignore[attr-defined]
+        FilterType._aggregate_type = aggregate_type  # type: ignore[attr-defined]
         if FieldType is not None:
             FilterType._field_type = FieldType  # type: ignore[attr-defined]
         if object_annotations:
@@ -4377,6 +4445,15 @@ class BaseBackend:
         for _, item in items:
             if getattr(item, "_count_type", None) is not None and item not in counted:
                 dropped.setdefault(item, set()).add("count")
+            if getattr(item, "_aggregate_type", None) is not None and (
+                item not in counted
+                or dropped.get(item._aggregate_type, set()) >= _aggregates_of(item)
+            ):
+                dropped.setdefault(item, set()).add("aggregate")
+            compared = comparable_columns(getattr(item, "_column_types", {}))
+            field_cut = cuts.get(getattr(item, "_field_type", None))
+            if compared and field_cut is not None and not compared & field_cut.keep:
+                dropped.setdefault(item, set()).add("compare")
         for container, labels in dropped.items():
             existing = cuts.get(container)
             names = (
@@ -4394,8 +4471,8 @@ class BaseBackend:
     ) -> set[Any]:
         """The filters a to-many relation the schema keeps leads to.
 
-        ``count`` counts a parent's related rows, so any other filter has no
-        use for it.
+        ``count`` and ``aggregate`` read a parent's related rows, so any other
+        filter has no use for them.
         """
         counted: set[Any] = set()
         for model, parent in items:

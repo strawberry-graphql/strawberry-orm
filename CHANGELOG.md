@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.40.0
+
+### Added
+
+- **`aggregate` on a to-many relation's filter: bounds on a total of the related rows.** `borrowers(filter: {object: {loans: {aggregate: {where: {field: {status: {exact: "open"}}}, sum: {amount: {lte: 50000}}}}}})` keeps borrowers whose open loans total at most 50,000. `sum`, `avg`, `min`, `max` and `median` each take a lookup per column, and all that are set must hold. Over no rows `sum` is 0, and the others have no value and do not pass. It goes where `count` does and is scoped as `count` is; each bound counts as a branch. `median` needs PostgreSQL. See [Bounds on totals of related rows](docs/behavior.md#bounds-on-totals-of-related-rows).
+- **`compare` in a filter: a column tested against another column.** `loans(filter: {compare: {field: "signedAt", lte: {field: "openedAt", plus: "P30D"}}})` compares two columns of one row, with `exact`, `neq`, `gt`, `gte`, `lt` and `lte`. `plus` adds a number or a duration, and `times` multiplies a number. `outer: {field: "closedAt", up: 1}` reads the column from the row an `object` hop came from. Only columns the filter offers in the schema can be named. See [Comparing columns](docs/behavior.md#comparing-columns).
+
+  These add `ColumnComparison`, `ColumnOperand`, `OuterColumn` and `ColumnShift` to the schema, and `<Model>AggregateBounds`, `<Model>NumberBounds` and `<Model>ExtremeBounds` for each model a filterable list relation leads to. An app with a type of its own by one of those names in the same schema has to rename one of them. A `@filter_field` method named `aggregate` or `compare` keeps working, and its filter has no such arm.
+
 ## 0.39.0
 
 ### Added

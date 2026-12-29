@@ -50,9 +50,9 @@ Accepted by all three constructors.
 | `batch_writes` | `False` | Read the rows a list's upserts match, and the rows its items name by key, together before its first item is written; put a write's updates, links and (where the database returns the keys of a bulk insert) new rows off, and write them together before the next read. See [Batched writes](docs/behavior.md#batched-writes-batch_writes). |
 | `max_write_items` | `None` | Cap the items one `apply_upsert` or `apply_ref_list` carries: the root, each `apply_ref_list` item, and each item of a list at any depth. Checked before anything is written; more raises `UpsertValidationError`. A positive `int`. |
 | `default_query_limit` | `None` | Cap each connection page (its size when `first`/`last` are not given), each generated root list, and each root list an `@orm.field.eager()` or `orm.field.lazy(filters=…, order=…)` resolver returns as a query, after its filter, order and scope. Nested relation lists, and a resolver's own query on a field with no generated filter or order, are not capped. |
-| `max_filter_depth` | `10` | Cap filter nesting: each `not`, `all` / `any` / `oneOf` entry, `object` hop and `count` is a level, the foreign-key shortcut included. |
-| `max_filter_branches` | `50` | Cap the `all` / `any` / `oneOf` entries across one filter argument, each reference to a variable included. |
-| `max_in_list_size` | `500` | Cap the `inList` / `notInList` values (two per `range`) across one filter argument, each reference to a variable included. |
+| `max_filter_depth` | `10` | Cap filter nesting: each `not`, `all` / `any` / `oneOf` entry, `object` hop, `count` and `aggregate` is a level, the foreign-key shortcut included. |
+| `max_filter_branches` | `50` | Cap the `all` / `any` / `oneOf` entries, and the bounds of each `aggregate`, across one filter argument, each reference to a variable included. |
+| `max_in_list_size` | `500` | Cap the `inList` / `notInList` values (two per `range`, one per test of a `compare`) across one filter argument, each reference to a variable included. |
 | `max_regex_filters` | `3` | Cap the `regex` and `iRegex` lookups across one filter argument and across one request. |
 | `max_filter_text_length` | `1000` | Cap the characters of `contains`, `startsWith` and `endsWith` text, `i` forms included, across one filter argument and across one request. |
 | `max_filter_value_length` | `100000` | Cap the characters of every value a filter binds, each reference to a variable counted, across one filter argument and across one request. |
@@ -215,6 +215,17 @@ Generated per column type, and exported so you can reference them in custom filt
 | `IDLookup`, `ReferenceLookup` | `exact`, `neq`, `is_null`, `in_list`, `not_in_list` |
 
 A filter reached through a to-many relation also takes `count`, a generated `<Model>Count` input with `where` (the related filter) and the bounds `exact`, `gte`, `lte`, `gt` and `lt`. See [Counting related rows](docs/behavior.md#counting-related-rows).
+
+It takes `aggregate` too, a generated `<Model>AggregateBounds` input with `where` and `sum`, `avg`, `median` (a `FloatComparisonLookup` per number column) and `min`, `max` (the column's own lookup). `median` needs PostgreSQL. See [Bounds on totals](docs/behavior.md#bounds-on-totals-of-related-rows).
+
+Every filter with a number, date, datetime or text column takes `compare`, which tests a column against a column. See [Comparing columns](docs/behavior.md#comparing-columns).
+
+| Input | Fields |
+|-------|--------|
+| `ColumnComparison` | `field`, and at least one of `exact`, `neq`, `gt`, `gte`, `lt`, `lte`, each a `ColumnOperand` |
+| `ColumnOperand` | `field` or `outer`, with optional `times` (a number) and `plus` (`ColumnShift`) |
+| `OuterColumn` | `field`, `up` (default `1`) |
+| `ColumnShift` | Scalar: a number, or an ISO 8601 duration of weeks, days, hours, minutes and whole seconds such as `"P30D"` |
 
 ---
 

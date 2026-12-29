@@ -722,3 +722,31 @@ class TestGroupedRows:
         assert str(Query.select(median)) == (
             'SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY "value")'
         )
+
+    def test_a_filter_adds_a_duration_as_an_interval(self):
+        """On the databases these tests do not open."""
+        import datetime
+
+        from pypika_tortoise import Query
+        from pypika_tortoise.terms import Field
+
+        from strawberry_orm.backends.filter_compare import DATE
+        from strawberry_orm.backends.tortoise import (
+            _refuse_moving_dates,
+            _RowQ,
+            _tortoise_moved,
+        )
+
+        by = datetime.timedelta(days=2, hours=1)
+        moved = _tortoise_moved(Field("value"), DATE, by, True, "postgres")
+        assert str(Query.select(moved)) == (
+            "SELECT \"value\"+INTERVAL '2 days 3600 seconds'"
+        )
+        as_it_is = _tortoise_moved(Field("value"), DATE, None, True, "postgres")
+        assert str(Query.select(as_it_is)) == 'SELECT "value"'
+        comparison = SimpleNamespace(tests=[("gt", SimpleNamespace(plus=by))])
+        _refuse_moving_dates(comparison, "postgres")
+        with pytest.raises(ValueError, match="PostgreSQL and SQLite, not mysql"):
+            _refuse_moving_dates(comparison, "mysql")
+        # Tortoise drops a condition that holds nothing, which this does not.
+        assert _RowQ(lambda table: None)

@@ -420,6 +420,23 @@ Across a to-many relation, `count` asks how many related rows match. `where` is 
 } } } }) { name } }
 ```
 
+`aggregate` bounds the `sum`, `avg`, `min`, `max` or `median` of the related rows' columns the same way. [How totals work](docs/behavior.md#bounds-on-totals-of-related-rows).
+
+```graphql
+{ users(filter: { object: { posts: { aggregate: {
+    where: { field: { isPublished: { exact: true } } }, sum: { wordCount: { gte: 5000 } }
+} } } }) { name } }
+```
+
+`compare` tests a column against another column of the same row, or against one of the row an `object` hop came from (`outer`). [How comparisons work](docs/behavior.md#comparing-columns).
+
+```graphql
+{ loans(filter: { compare: { field: "signedAt", lte: { field: "openedAt", plus: "P30D" } } }) { id } }
+{ loans(filter: { object: { payments: { compare: {
+    field: "receivedAt", gt: { outer: { field: "closedAt" } }
+} } } }) { id } }
+```
+
 `project=` limits which relations appear and how deep traversal goes. `None` includes every relation with a registered filter, `{}` is scalar lookups only, `{"author": {}}` includes `author` as a leaf, and `{"post": {"author": {}}}` allows one more hop.
 
 The shape is a recursive `@oneOf` of `field`, `all`, `any`, `not`, and `oneOf`. String lookups: `exact`, `neq`, `contains`, `iContains`, `startsWith`, `iStartsWith`, `endsWith`, `iEndsWith`, `inList`, `notInList`, `isNull`. `regex` and `iRegex` are off. `enable_regex_filters=True` turns them on and raises `ValueError` on Tortoise. [Which patterns are refused](docs/behavior.md#filter-shape).

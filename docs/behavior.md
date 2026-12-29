@@ -725,6 +725,64 @@ The filter behind a to-many relation takes `count`, a condition on how many of t
 
 The input is named `<Model>Count`. A schema built with `orm.schema()` has it only for models a list relation leads to. A `@filter_field` method named `count` keeps its name, and that filter has no `count` arm.
 
+#### Bounds on totals of related rows
+
+`aggregate` goes where `count` does, and bounds what a function reads over the parent's related rows:
+
+```graphql
+# Borrowers whose open loans total at most 50,000, none scored under 680
+{
+  borrowers(filter: {
+    object: { loans: { aggregate: {
+      where: { field: { status: { exact: "open" } } }
+      sum: { amount: { lte: 50000 } }
+      min: { score: { gte: 680 } }
+    } } }
+  }) { name }
+}
+```
+
+- `sum`, `avg` and `median` take the related type's number columns, and `min` and `max` its numbers, dates and datetimes: those of them its filter offers. The first three are compared as floats, and `min` and `max` with the column's own lookup.
+- Every bound must hold, and all read the same rows, those `where` keeps. An `aggregate` with no bound is refused, and so is a column given without a test.
+- A null column is skipped. Over no rows, or none with a value, `sum` is 0 and the others have no value: they pass no test but `isNull: true`.
+- `not` around the `object` is SQL's: a parent whose `min` has no value passes neither the bound nor its negation. Beyond another `object` hop such a row is one that does not match, so `not` around that hop keeps its parent.
+- Scopes, rows linked twice, the refusals and `max_filter_depth` are as for `count`. Each bound also counts as a branch of `max_filter_branches`.
+- `median` needs PostgreSQL, and is refused elsewhere.
+
+The inputs are named `<Model>AggregateBounds`, `<Model>NumberBounds` and `<Model>ExtremeBounds`. A `@filter_field` method named `aggregate` keeps its name, and that filter has no `aggregate` arm.
+
+#### Comparing columns
+
+`compare` tests a column of the row against another column, with `exact`, `neq`, `gt`, `gte`, `lt` and `lte`. All that are set must hold:
+
+```graphql
+# Loans signed within 30 days of opening
+{ loans(filter: { compare: { field: "signedAt", lte: { field: "openedAt", plus: "P30D" } } }) { id } }
+```
+
+- `plus` adds a number to a number, or a duration to a date or a datetime: ISO 8601, of weeks, days, hours, minutes and whole seconds, with a leading `-` to go back. Years and months are refused, as they are no fixed length. `times` multiplies a number, before `plus` is added.
+- Numbers compare with numbers, dates and datetimes with each other (a date is the start of its day), and text with text by `exact` and `neq` only. Anything else is refused.
+- If either column is null the row does not pass, nor does it pass under `not`.
+- On SQLAlchemy and Tortoise a duration can be added on PostgreSQL and SQLite only. SQLAlchemy goes by the `dialect=` the ORM was built with, `"postgresql"` by default.
+
+`outer` reads the column from the row an `object` hop came from. `up` is how many hops out it is, 1 unless given:
+
+```graphql
+# Loans with a payment received after the loan's own closing
+{ loans(filter: { object: { payments: { compare: {
+    field: "receivedAt", gt: { outer: { field: "closedAt" } }
+} } } }) { id } }
+
+# Borrowers with a payment received after the borrower was last reviewed
+{ borrowers(filter: { object: { loans: { object: { payments: { compare: {
+    field: "receivedAt", gt: { outer: { field: "reviewedAt", up: 2 } }
+} } } } } }) { name } }
+```
+
+`outer` works in the `where` of a `count` or an `aggregate` too, where the nearest hop is the relation counted. It is refused where fewer than `up` hops enclose it. It changes nothing about which rows are read: each hop is scoped as it always is.
+
+Columns are named by strings, spelled as the schema spells them. A name is good only if that row's own filter offers the column in this schema, so a comparison cannot read a column the caller could not filter on; a foreign key's own column is not one. Each test counts as one value of `max_in_list_size`. A filter with nothing to compare has no `compare` arm, and neither does one with a `@filter_field` method of that name.
+
 #### Filter projection
 
 Pass `project={...}` to control which relations appear in `object` and how deep traversal can go:

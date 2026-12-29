@@ -26,6 +26,8 @@ from typing import Any
 
 import strawberry
 
+from strawberry_orm.backends.filter_aggregate import is_aggregate_arm, set_bounds
+from strawberry_orm.backends.filter_compare import compare_tests, is_compare_arm
 from strawberry_orm.backends.filter_count import COUNT_BOUNDS, is_count_arm
 
 #: How many ``regex`` and ``iRegex`` lookups a request's filters hold, by default.
@@ -63,8 +65,11 @@ def check_filter_budget(
     """Refuse *filter_input* when, taken whole, it is over a limit.
 
     ``max_branches`` counts the entries of every ``all``, ``any`` and
-    ``oneOf`` list, those in a ``count``'s ``where`` included, and ``max_values`` every ``inList`` and ``notInList``
-    value and the two ends of every ``range``. ``max_regex_filters`` counts
+    ``oneOf`` list, those in the ``where`` of a ``count`` or an ``aggregate``
+    included, and each bound of an ``aggregate``, which is a subquery of its
+    own. ``max_values`` counts every ``inList`` and ``notInList`` value, the
+    two ends of every ``range`` and each test of a ``compare``.
+    ``max_regex_filters`` counts
     every ``regex`` and ``iRegex`` lookup, ``max_text_length`` the
     characters of every text lookup, and ``max_value_length`` the characters
     of every value, a custom filter field's included, in this filter and,
@@ -90,11 +95,6 @@ def check_filter_budget(
                 continue
             if key in _BRANCH_KEYS:
                 branches += len(value)
-                if branches > max_branches:
-                    raise ValueError(
-                        f"Filter has over {max_branches} branches in total; "
-                        f"maximum is {max_branches}"
-                    )
                 pending.extend((branch, depth + 1) for branch in value)
             elif key == "not_":
                 pending.append((value, depth + 1))
@@ -109,16 +109,31 @@ def check_filter_budget(
                 regexes += matched
                 text += written
                 size += measured
-                if values > max_values:
-                    raise ValueError(
-                        f"Filter lists over {max_values} values in total; "
-                        f"maximum is {max_values}"
-                    )
             elif is_count_arm(node, key):
                 pending.append((value.where, depth + 1))
                 size += sum(_size(getattr(value, bound)) for bound in COUNT_BOUNDS)
+            elif is_aggregate_arm(node, key):
+                pending.append((value.where, depth + 1))
+                for bound in set_bounds(value):
+                    branches += 1
+                    listed, *_, measured = _lookup_costs(bound.lookup)
+                    values += listed
+                    size += measured
+            elif is_compare_arm(node, key):
+                values += compare_tests(value)
+                size += _size(value)
             else:
                 size += _size(value)
+            if branches > max_branches:
+                raise ValueError(
+                    f"Filter has over {max_branches} branches in total; "
+                    f"maximum is {max_branches}"
+                )
+            if values > max_values:
+                raise ValueError(
+                    f"Filter lists over {max_values} values in total; "
+                    f"maximum is {max_values}"
+                )
             _check_costs((regexes, text, size), limits, "Filter has")
     _charge_request(info, (regexes, text, size), limits)
 
@@ -171,27 +186,33 @@ def _charge_request(info: Any, costs: tuple[int, ...], limits: tuple[int, ...]) 
     charged[key] = after
 
 
-def _field_costs(field_input: Any) -> tuple[int, int, int, int]:
+def _field_costs(field_input: Any) -> tuple[int, ...]:
     """The values listed, regex lookups, characters of text lookups and of values."""
-    listed = matched = written = measured = 0
-    for column in field_input.__class__.__dataclass_fields__:
-        lookup = getattr(field_input, column)
-        if lookup is strawberry.UNSET or lookup is None:
+    costs = [
+        _lookup_costs(lookup)
+        for column in field_input.__class__.__dataclass_fields__
+        if (lookup := getattr(field_input, column)) is not strawberry.UNSET
+        and lookup is not None
+    ]
+    return tuple(map(sum, zip((0, 0, 0, 0), *costs, strict=True)))
+
+
+def _lookup_costs(lookup: Any) -> tuple[int, int, int, int]:
+    """What :func:`_field_costs` counts, of one column's *lookup*."""
+    listed = matched = written = 0
+    for op_name in lookup.__class__.__dataclass_fields__:
+        value = getattr(lookup, op_name)
+        if value is strawberry.UNSET or value is None:
             continue
-        measured += _size(lookup)
-        for op_name in lookup.__class__.__dataclass_fields__:
-            value = getattr(lookup, op_name)
-            if value is strawberry.UNSET or value is None:
-                continue
-            if isinstance(value, list):
-                listed += len(value)
-            elif op_name == "range":
-                listed += 2
-            elif op_name in _REGEX_LOOKUPS:
-                matched += 1
-            elif op_name in _TEXT_LOOKUPS and isinstance(value, str):
-                written += len(value)
-    return listed, matched, written, measured
+        if isinstance(value, list):
+            listed += len(value)
+        elif op_name == "range":
+            listed += 2
+        elif op_name in _REGEX_LOOKUPS:
+            matched += 1
+        elif op_name in _TEXT_LOOKUPS and isinstance(value, str):
+            written += len(value)
+    return listed, matched, written, _size(lookup)
 
 
 def _size(value: Any) -> int:

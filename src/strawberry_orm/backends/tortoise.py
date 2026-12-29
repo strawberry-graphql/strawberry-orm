@@ -5,24 +5,45 @@ from __future__ import annotations
 import datetime
 import importlib
 import inspect
+import operator
 import re
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable
 from contextlib import asynccontextmanager, contextmanager
 from decimal import Decimal
-from functools import wraps
+from functools import partial, wraps
 from types import SimpleNamespace
 from typing import Any
 
 import strawberry
-from pypika_tortoise.terms import AggregateFunction
+from pypika_tortoise import Table
+from pypika_tortoise.terms import AggregateFunction, Criterion, Not, Term
 from strawberry.extensions import SchemaExtension
 from tortoise.expressions import Function as ExpressionFunction
+from tortoise.expressions import Q
 from tortoise.models import Model
 from tortoise.queryset import QuerySet
 
 from strawberry_orm._quoting import quoted
+from strawberry_orm.backends.filter_aggregate import (
+    AGGREGATE_MISPLACED,
+    EXTREME_AGGREGATES,
+    aggregate_bounds,
+    is_aggregate_arm,
+    refuse_median,
+    refuse_to_one_aggregate,
+    relation_aggregate,
+)
 from strawberry_orm.backends.filter_budget import check_filter_budget
+from strawberry_orm.backends.filter_compare import (
+    DATE,
+    DATETIME,
+    Comparison,
+    FilterRow,
+    is_compare_arm,
+    needs_row_of_its_own,
+    read_comparison,
+)
 from strawberry_orm.backends.filter_count import (
     COUNT_BOUNDS,
     COUNT_MISPLACED,
@@ -2426,6 +2447,335 @@ def _tortoise_count_q(
     return clause
 
 
+class _RowQ(Q):
+    """A condition written in pypika, on the table its row is read from.
+
+    Tortoise has no way to say in a ``Q`` that a subquery reads a row of the
+    query around it, nor to filter a table under another name, so what needs
+    either is built once Tortoise resolves the condition and hands the table.
+    """
+
+    __slots__ = ("_build",)
+
+    def __init__(self, build: Callable[[Any], Any]) -> None:
+        super().__init__()
+        self._build = build
+
+    def __bool__(self) -> bool:
+        return True
+
+    def __invert__(self) -> Q:
+        negated = Q(self)
+        negated.negate()
+        return negated
+
+    def resolve(self, resolve_context: Any) -> Any:
+        from tortoise.query_utils import QueryModifier
+
+        return QueryModifier(where_criterion=self._build(resolve_context.table))
+
+
+class _Nested(Criterion):  # type: ignore[misc]
+    """A pypika *query* as one term of another, after *keyword* if it has one."""
+
+    def __init__(self, query: Any, keyword: str = "") -> None:
+        super().__init__()
+        self.query = query
+        self.keyword = keyword
+
+    def get_sql(self, ctx: Any) -> str:
+        return f"{self.keyword}({self.query.get_sql(ctx.copy(subquery=False))})"
+
+
+def _tortoise_dialect(model: Any) -> str:
+    return model._meta.db.capabilities.dialect
+
+
+def _tortoise_column(table: Any, model: Any, name: str) -> Any:
+    """*model*'s column *name* on *table*, as a value the database compares."""
+    field = model._meta.fields_map[name]
+    term = table[model._meta.fields_db_projection[name]]
+    # SQLite keeps a decimal as text.
+    cast = field.get_for_dialect(_tortoise_dialect(model), "function_cast")
+    return term if cast is None else cast(field, term)
+
+
+def _tortoise_related(
+    backend: Any, row: FilterRow, relation: str, info: Any, where: Any
+) -> tuple[Any, Any]:
+    """The rows *relation* leads to from the row *row* came from, and their table.
+
+    A pypika query, still to be told what to select, of the rows matching
+    *where* that the relation's scoping allows. Their table has a name of its
+    own, by how deep the hop is, so a condition further in can name it, or a
+    table it shares its model with. *row* is given the table as its source.
+    """
+    from tortoise.expressions import ResolveContext, Subquery
+
+    related = row.model
+    outer = row.outer.source  # type: ignore[union-attr]
+    model = row.outer.model  # type: ignore[union-attr]
+    meta = related._meta
+    name = f"_orm_{row.depth}"
+    table = Table(meta.db_table, schema=meta.schema, alias=name)
+    row.source = table
+    field = model._meta.fields_map[relation]
+    kind = _relation_kind(field)
+    key = table[meta.db_pk_column]
+    if kind == "ManyToManyFieldInstance":
+        through = Table(field.through, schema=field.through_schema, alias=f"{name}_via")
+        linked = (
+            meta.db.query_class.from_(through)
+            .select(through[field.forward_key])
+            .where(through[field.backward_key] == outer[model._meta.db_pk_column])
+        )
+        joined = key.isin(_Nested(linked))
+    else:
+        far = field.to_field_instance
+        far_column = far.source_field or far.model_field_name
+        if kind in _FORWARD_REL_TYPES:
+            near = model._meta.fields_db_projection[field.source_field]
+            joined = table[far_column] == outer[near]
+        else:
+            joined = table[field.relation_source_field] == outer[far_column]
+    rows = meta.db.query_class.from_(table).where(joined)
+    get_qs = backend.relation_scope(model, relation, info)
+    if get_qs is not None:
+        visible = _keyed_rows(get_qs(related.all(), info)).values(meta.pk_attr)
+        rows = rows.where(key.isin(Subquery(visible)))
+    if where is not None:
+        # Joins nothing: past a hop built here, so is every other one.
+        matching = where.resolve(
+            ResolveContext(
+                model=related, table=table, annotations={}, custom_filters={}
+            )
+        )
+        rows = rows.where(matching.where_criterion)
+    return rows, table
+
+
+def _tortoise_exists_q(
+    backend: Any, row: FilterRow, relation: str, info: Any, where: Any
+) -> Any:
+    """``Q`` on a row *relation* leads to matching *where*."""
+
+    def build(table: Any) -> Any:
+        row.outer.source = table  # type: ignore[union-attr]
+        rows, related = _tortoise_related(backend, row, relation, info, where)
+        key = related[row.model._meta.db_pk_column]
+        return _Nested(rows.select(key), "EXISTS ")
+
+    return _RowQ(build)
+
+
+def _tortoise_correlated_count_q(
+    backend: Any,
+    row: FilterRow,
+    relation: str,
+    info: Any,
+    where: Any,
+    bounds: dict[str, int],
+) -> Any:
+    """:func:`_tortoise_count_q`, for a *where* that reads the parent's row."""
+    from pypika_tortoise.functions import Count
+
+    def build(table: Any) -> Any:
+        row.outer.source = table  # type: ignore[union-attr]
+        rows, _ = _tortoise_related(backend, row, relation, info, where)
+        counted = _Nested(rows.select(Count("*")))
+        return Criterion.all(
+            [COUNT_BOUNDS[bound](counted, value) for bound, value in bounds.items()]
+        )
+
+    return _RowQ(build)
+
+
+_COMPARE_OPERATORS: dict[str, Callable[[Any, Any], Any]] = {
+    **COUNT_BOUNDS,
+    "neq": operator.ne,
+}
+
+
+def _tortoise_passes(value: Any, test: str, given: Any) -> Any:
+    """Whether *value*, a term, passes one *test* of a lookup."""
+    if test == "is_null":
+        return value.isnull() if given else value.notnull()
+    if test == "in_list":
+        return value.isin(given)
+    if test == "not_in_list":
+        # ``notin`` sets a flag that negating it again leaves as it is.
+        return Not(value.isin(given))
+    if test == "range":
+        return value.between(*given)
+    return _COMPARE_OPERATORS[test](value, given)
+
+
+def _tortoise_aggregate_q(
+    backend: Any,
+    row: FilterRow,
+    relation: str,
+    info: Any,
+    where: Any,
+    bounds: list[Any],
+) -> Any:
+    """``Q`` on what each of *bounds* reads over the rows of a to-many *relation*."""
+    from pypika_tortoise import functions
+
+    aggregates = {
+        "sum": functions.Sum,
+        "avg": functions.Avg,
+        "median": _Median,
+        "min": functions.Min,
+        "max": functions.Max,
+    }
+
+    def build(table: Any) -> Any:
+        row.outer.source = table  # type: ignore[union-attr]
+        rows, related = _tortoise_related(backend, row, relation, info, where)
+        passed = []
+        for bound in bounds:
+            field = row.model._meta.fields_map[bound.column]
+            column = _tortoise_column(related, row.model, bound.column)
+            value: Any = _Nested(rows.select(aggregates[bound.function](column)))
+            if bound.function == "sum":
+                value = functions.Coalesce(value, 0)
+            read = partial(
+                _tortoise_bound_value,
+                field=field if bound.function in EXTREME_AGGREGATES else None,
+            )
+            for test, given in bound.tests:
+                if test == "range":
+                    given = (read(given.start), read(given.end))
+                elif isinstance(given, list):
+                    given = [read(item) for item in given]
+                elif test != "is_null":
+                    given = read(given)
+                passed.append(_tortoise_passes(value, test, given))
+        return Criterion.all(passed)
+
+    return _RowQ(build)
+
+
+def _tortoise_bound_value(value: Any, field: Any) -> Any:
+    """*value*, a bound's, as the database compares it with what it bounds.
+
+    With *field*, the value is one of that column's. A total or an average is
+    a number of no column, which a driver would bind as the integer it sees
+    compared.
+    """
+    from pypika_tortoise.functions import Cast
+    from pypika_tortoise.terms import ValueWrapper
+
+    if field is None:
+        return Cast(ValueWrapper(float(value)), "DOUBLE PRECISION")
+    if isinstance(value, str):
+        return ValueWrapper(field.to_db_value(field.to_python_value(value), None))
+    return ValueWrapper(value)
+
+
+def _tortoise_compare_q(comparison: Comparison, dialect: str) -> Any:
+    """``Q`` on a column passing each test *comparison* makes of it."""
+    left = comparison.column
+
+    def build(table: Any) -> Any:
+        left.row.source = table
+        passed = []
+        for test, operand in comparison.tests:
+            of = operand.column
+            right = _tortoise_column(of.row.source, of.row.model, of.name)
+            value = _tortoise_column(table, left.row.model, left.name)
+            # A date tested against a datetime is read as the start of its day.
+            as_datetime = DATETIME in (left.kind, operand.kind)
+            if operand.times is not None:
+                right = right * _tortoise_number(operand.times)
+            if operand.plus is not None and not isinstance(
+                operand.plus, datetime.timedelta
+            ):
+                right = right + _tortoise_number(operand.plus)
+            else:
+                right = _tortoise_moved(
+                    right, of.kind, operand.plus, as_datetime, dialect
+                )
+            value = _tortoise_moved(value, left.kind, None, as_datetime, dialect)
+            passed.append(_COMPARE_OPERATORS[test](value, right))
+        return Criterion.all(passed)
+
+    return _RowQ(build)
+
+
+def _refuse_moving_dates(comparison: Comparison, dialect: str) -> None:
+    """Raise for a duration added on a database there is no SQL here to add it on."""
+    if dialect not in ("postgres", "sqlite") and any(
+        isinstance(operand.plus, datetime.timedelta) for _, operand in comparison.tests
+    ):
+        raise ValueError(
+            f"Adding a duration in a filter is supported on PostgreSQL and "
+            f"SQLite, not {dialect}."
+        )
+
+
+def _tortoise_number(value: Any) -> Any:
+    """*value* to work into a column, typed, as the driver cannot tell its type."""
+    from pypika_tortoise.functions import Cast
+    from pypika_tortoise.terms import ValueWrapper
+
+    kind = {int: "BIGINT", float: "DOUBLE PRECISION"}.get(type(value), "NUMERIC")
+    return Cast(ValueWrapper(value), kind)
+
+
+def _tortoise_moved(
+    term: Any,
+    kind: str,
+    by: datetime.timedelta | None,
+    as_datetime: bool,
+    dialect: str,
+) -> Any:
+    """*term*, of *kind*, moved *by* a duration, or as it is.
+
+    SQLite keeps a date and a datetime as text, compared as text, so there a
+    date read *as_datetime* is given a time, and a moved one is written as the
+    column's own values are, down to the fraction of a second and the offset.
+    """
+    from pypika_tortoise.functions import Function
+    from pypika_tortoise.terms import LiteralValue
+    from tortoise.timezone import get_use_tz
+
+    seconds = None if by is None else by.days * 86_400 + by.seconds
+    if dialect == "sqlite":
+        if kind == DATE and as_datetime:
+            start = " 00:00:00+00:00" if get_use_tz() else " 00:00:00"
+            term = _Joined(term, LiteralValue(f"'{start}'"))
+        if seconds is None:
+            return term
+        if not as_datetime:
+            move = LiteralValue(f"'{by.days:+d} days'")  # type: ignore[union-attr]
+            return Function("STRFTIME", LiteralValue("'%Y-%m-%d'"), term, move)
+        whole = Function(
+            "STRFTIME",
+            LiteralValue("'%Y-%m-%d %H:%M:%S'"),
+            Function("SUBSTR", term, LiteralValue("1"), LiteralValue("19")),
+            LiteralValue(f"'{seconds:+d} seconds'"),
+        )
+        return _Joined(whole, Function("SUBSTR", term, LiteralValue("20")))
+    if by is None:
+        return term
+    # Whole days are added as days, which a change of the clocks can lengthen.
+    length = f"{by.days} days {by.seconds} seconds"
+    return term + LiteralValue(f"INTERVAL '{length}'")
+
+
+class _Joined(Term):  # type: ignore[misc]
+    """Two texts as one, or ``NULL`` when either is."""
+
+    def __init__(self, left: Any, right: Any) -> None:
+        super().__init__()
+        self.left = left
+        self.right = right
+
+    def get_sql(self, ctx: Any) -> str:
+        return f"({self.left.get_sql(ctx)} || {self.right.get_sql(ctx)})"
+
+
 def _build_tortoise_filter(
     filter_input: Any,
     *,
@@ -2440,12 +2790,17 @@ def _build_tortoise_filter(
     _depth: int = 0,
     _prefix: str = "",
     _on_query: bool = True,
+    _row: FilterRow | None = None,
+    _apart: bool = False,
 ) -> tuple[Any, Any]:
     """Return ``(Q_clause | None, query)``.
 
     A ``@filter_field`` narrows *query* itself only while the filter so far
     is a plain AND at the top (``_on_query``). Anywhere else - under
     ``not:``, ``any:``, ``oneOf:`` or ``object:`` - it becomes a clause.
+    *_row* is the row the filter is about, for a comparison further in to
+    read, and *_apart* whether it is read in a subquery of its own, which
+    names its table and so joins no other.
     """
 
     if _depth > max_depth:
@@ -2457,6 +2812,7 @@ def _build_tortoise_filter(
     fields = filter_input.__class__.__dataclass_fields__
     custom_filters = getattr(type(filter_input), "_custom_filters", {})
     custom_filter_keys = frozenset(custom_filters.keys())
+    row = _row or FilterRow(type(filter_input), model)
     recurse_kw = dict(
         query=query,
         model=model,
@@ -2469,6 +2825,8 @@ def _build_tortoise_filter(
         _depth=_depth + 1,
         _prefix=_prefix,
         _on_query=False,
+        _row=row,
+        _apart=_apart,
     )
 
     for key in fields:
@@ -2483,12 +2841,17 @@ def _build_tortoise_filter(
                 )
 
                 raise ValueError(_FILTER_RELATION_PRESENCE_ERROR)
-            from tortoise.expressions import Q
-
             rel_name = _prefix.removesuffix("__")
             return Q(**{f"{rel_name}_id__isnull": val}), query
         elif is_count_arm(filter_input, key):
             raise ValueError(COUNT_MISPLACED)
+        elif is_aggregate_arm(filter_input, key):
+            raise ValueError(AGGREGATE_MISPLACED)
+        elif is_compare_arm(filter_input, key):
+            comparison = read_comparison(val, row, info)
+            dialect = _tortoise_dialect(model)
+            _refuse_moving_dates(comparison, dialect)
+            return _tortoise_compare_q(comparison, dialect), query
         elif key == "field":
             clause = _build_tortoise_field_clause(
                 val,
@@ -2527,7 +2890,44 @@ def _build_tortoise_filter(
                         backend, model, rel_name, info, _prefix
                     )
                     return (~present if is_null_val else present), query
+                if _apart and is_null_val not in (strawberry.UNSET, None):
+                    return Q(**{f"{rel_name}_id__isnull": is_null_val}), query
+                aggregate = relation_aggregate(nested_filter)
                 count = relation_count(nested_filter)
+                apart = _apart or needs_row_of_its_own(nested_filter)
+                if apart:
+                    rel_model = backend._relation_target_model(model, rel_name)
+                    rel_row = row.hop(type(nested_filter), rel_model)
+                    inner_kw = {
+                        **recurse_kw,
+                        "query": query,
+                        "model": rel_model,
+                        "_prefix": "",
+                        "_row": rel_row,
+                        "_apart": True,
+                    }
+                if aggregate is not None:
+                    if kind not in _TO_MANY_REL_TYPES:
+                        refuse_to_one_aggregate(rel_name)
+                    bounds = aggregate_bounds(aggregate)
+                    if any(bound.function == "median" for bound in bounds):
+                        refuse_median(_tortoise_dialect(model))
+                    with past_a_hop():
+                        where, query = _build_tortoise_filter(
+                            aggregate.where, **{**inner_kw, "_depth": _depth + 2}
+                        )
+                    return _tortoise_aggregate_q(
+                        backend, rel_row, rel_name, info, where, bounds
+                    ), query
+                if count is not None and apart and kind in _TO_MANY_REL_TYPES:
+                    limits = count_bounds(count)
+                    with past_a_hop():
+                        where, query = _build_tortoise_filter(
+                            count.where, **{**inner_kw, "_depth": _depth + 2}
+                        )
+                    return _tortoise_correlated_count_q(
+                        backend, rel_row, rel_name, info, where, limits
+                    ), query
                 if count is not None:
                     if kind not in _TO_MANY_REL_TYPES:
                         refuse_to_one_count(rel_name)
@@ -2571,6 +2971,14 @@ def _build_tortoise_filter(
                         return _tortoise_matching_rows(
                             model, scope_q & fk_clause, _prefix
                         ), query
+                if apart:
+                    with past_a_hop():
+                        where, query = _build_tortoise_filter(nested_filter, **inner_kw)
+                    if where is None:
+                        return None, query
+                    return _tortoise_exists_q(
+                        backend, rel_row, rel_name, info, where
+                    ), query
                 with past_a_hop():
                     nested_clause, query = _build_tortoise_filter(
                         nested_filter,
@@ -3119,8 +3527,7 @@ class _GroupedRows:
 
     def _median(self, column: Any) -> Any:
         dialect = self.db.capabilities.dialect
-        if dialect != "postgres":
-            raise ValueError(f"median is supported on PostgreSQL, not {dialect}.")
+        refuse_median(dialect)
         return _Median(column)
 
     def rankable(self, term: Any, field: Any) -> Any:

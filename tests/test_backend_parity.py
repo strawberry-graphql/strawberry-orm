@@ -38,6 +38,7 @@ EXCLUDED_FILES = {
     # Composite keys through a secondary, and scopes kept as a subquery or as
     # loader criteria, which only SQLAlchemy has.
     "test_relation_count_sqlalchemy.py",
+    "test_filter_columns_sqlalchemy.py",
     # Such a one-to-one holding a row by its key or its discriminator, and a
     # subclass typing its rows again: only SQLAlchemy's mapper declares them.
     "test_identity_columns_sqlalchemy.py",
